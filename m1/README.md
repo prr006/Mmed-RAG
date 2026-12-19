@@ -4,10 +4,11 @@ Pure Python 3.11+, **no third-party dependencies** (see `PROVENANCE.md` §3, D29
 Every module here is importable and testable with nothing installed.
 
 ```
-make m1-verify     # 189 tests, 7 gates, exit 0 required
+make m1-verify     # 215 tests, 7 gates, exit 0 required
 make m1-bench      # full-size synthetic index benchmark (~17 s)
 make m1-preflight  # S1 read-only: source, licence, disk, presence, split evidence (ZIP= / DATASET=)
 make m1-fingerprint ZIP=dataset.zip   # S1 conditions 4-9: size, sha256, CRC-32, split, mapping
+make m1-audit      # S1 dataset audit: CSV vs tree, NPZ structure, labels (needs the data)
 make m1-env        # what S0 certified about this machine
 ```
 

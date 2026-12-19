@@ -13,12 +13,17 @@ help:
 	@echo "make m1-bench      full-size synthetic index benchmark (no data, no GPU)"
 	@echo "make m1-preflight  S1 read-only: source, licence, disk, presence, split evidence"
 	@echo "make m1-fingerprint S1 conditions 4-9 on the archive (ZIP=...): size, sha256, CRC, mapping"
+	@echo "make m1-audit      S1 dataset audit (DATASET=... ANNOTATIONS=...)"
 	@echo "make m1-env        print the environment S0 certified (read-only)"
 	@echo "make m1-vendor     clone + pin-check the upstream repo (needs network)"
 	@echo "make clean         remove caches (never touches docs/)"
 
 ZIP ?=
 DATASET ?=
+ANNOTATIONS ?=
+MEMBERS ?= 8
+IMAGE_SHAPE ?=
+IMAGE_DTYPE ?=
 
 m1-preflight:  ## S1 read-only preflight. Optional: ZIP=path/to/dataset.zip DATASET=path/to/tree
 	@args=""; \
@@ -33,6 +38,14 @@ m1-fingerprint:  ## S1 conditions 4-9: size, sha256, CRC-32, split, mapping (no 
 	@test -n "$(ZIP)" || { echo "usage: make m1-fingerprint ZIP=/path/to/dataset.zip"; exit 64; }; \
 	 python3 tools/fingerprint_archive.py --zip "$(ZIP)" \
 	   --out artifacts/data/archive_fingerprint.json --escalate audit/split_escalation.md
+
+m1-audit:  ## S1 dataset audit (needs the data): DATASET=... ANNOTATIONS=... [IMAGE_SHAPE=664x512]
+	@test -n "$(DATASET)" -a -n "$(ANNOTATIONS)" || \
+	 { echo "usage: make m1-audit DATASET=/path/extracted ANNOTATIONS=/path/data_summary.csv"; exit 64; }; \
+	 python3 tools/audit_dataset.py --dataset-root "$(DATASET)" --annotations "$(ANNOTATIONS)" \
+	   $(if $(IMAGE_SHAPE),--image-shape $(IMAGE_SHAPE)) $(if $(IMAGE_DTYPE),--image-dtype $(IMAGE_DTYPE)) \
+	   --members $(MEMBERS) --json artifacts/data/s1_dataset_audit.json \
+	   --resolution audit/split_escalation.md
 
 m1-verify:
 	$(PY) tools/m1_verify.py

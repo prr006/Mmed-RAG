@@ -107,6 +107,30 @@ def filename_values(archive: zipfile.ZipFile, member: str, column: str) -> list[
     return values
 
 
+def read_csv_column(path: str | Path, column: str, *, max_bytes: int = 64 << 20) -> tuple[str, list[str]]:
+    """Header + one column from a CSV on disk (the official annotation may live outside the tree)."""
+    target = Path(path).expanduser()
+    if not target.is_file():
+        return "", []
+    if target.stat().st_size > max_bytes:
+        return "", []
+    lines = [line.rstrip("\r") for line in target.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+             if line.strip()]
+    if not lines:
+        return "", []
+    header = [cell.strip().strip('"') for cell in lines[0].split(",")]
+    folded = {name.lower(): index for index, name in enumerate(header)}
+    if column.lower() not in folded:
+        return header, []
+    index = folded[column.lower()]
+    values = []
+    for line in lines[1:]:
+        cells = line.split(",")
+        if index < len(cells):
+            values.append(cells[index].strip().strip('"'))
+    return header, values
+
+
 def npz_by_split(archive: zipfile.ZipFile) -> dict[str, set[str]]:
     """Basenames of every .npz, grouped by the split directory it sits under."""
     grouped: dict[str, set[str]] = {}
@@ -178,7 +202,8 @@ def verify_coverage(csv_values: list[str], npz_names: set[str]) -> dict:
     }
 
 
-def fingerprint(zip_path: str | Path, *, deep_crc: bool = True) -> dict:
+def fingerprint(zip_path: str | Path, *, deep_crc: bool = True,
+                annotations: str | Path | None = None) -> dict:
     archive_path = Path(zip_path).expanduser()
     if not archive_path.is_file():
         return {"status": "archive-missing", "path": str(archive_path), "source": SOURCE_URL}
@@ -194,6 +219,15 @@ def fingerprint(zip_path: str | Path, *, deep_crc: bool = True) -> dict:
     }
     report["sha256"] = sha256_stream(archive_path)
 
+    external: dict = {"path": None, "header": [], "values": []}
+    if annotations is not None:
+        external["path"] = str(Path(annotations).expanduser())
+        header, values = read_csv_column(annotations, "filename")
+        external["header"], external["values"] = header, values
+        report["annotations"] = {"path": external["path"], "header": header[:12], "values": len(values)}
+        if not header:
+            report["messages"].append(f"annotation CSV unusable or unreadable: {external['path']}")
+
     with zipfile.ZipFile(archive_path) as archive:
         report["crc"] = verify_crc(archive) if deep_crc else {"skipped": True}
         report["zip"] = analyze_zip(archive_path)
@@ -207,7 +241,7 @@ def fingerprint(zip_path: str | Path, *, deep_crc: bool = True) -> dict:
 
         directory_names = report["zip"]["directory_names"]
         counts = dict(report["zip"]["npz_counts"])
-        header = (report["csvs"].get("data_summary.csv") or {}).get("header", [])
+        header = (report["csvs"].get("data_summary.csv") or {}).get("header", []) or external["header"]
         split_rows = (report["csvs"].get("split_files.csv") or {}).get("rows")
 
         try:
@@ -228,6 +262,11 @@ def fingerprint(zip_path: str | Path, *, deep_crc: bool = True) -> dict:
             (n for n in ("gpt-4_summarized_notes.csv", "original_notes.csv") if n in report["csvs"]), None
         )
         report["mapping"] = {"notes_csv": notes_name, "column": None, "status": "not-checked"}
+        if notes_name is None and external["values"]:
+            notes_name = "external data_summary.csv"
+            report["csvs"].setdefault(notes_name, {"header": external["header"], "values": len(external["values"]),
+                                                   "member": None, "external": external["path"]})
+            report["mapping"]["notes_csv"] = notes_name
         if notes_name:
             notes_header = report["csvs"][notes_name]["header"]
             column = detect_join_column(notes_header)
@@ -239,7 +278,11 @@ def fingerprint(zip_path: str | Path, *, deep_crc: bool = True) -> dict:
                 report["messages"].append(str(exc))
                 report["status"] = "halted-join-unresolved"
             else:
-                values = filename_values(archive, report["csvs"][notes_name]["member"], column)
+                values = (
+                    external["values"]
+                    if report["csvs"][notes_name].get("member") is None
+                    else filename_values(archive, report["csvs"][notes_name]["member"], column)
+                )
                 grouped = npz_by_split(archive)
                 every_npz = set().union(*grouped.values()) if grouped else set()
                 report["mapping"]["overall"] = verify_mapping(values or [], every_npz)
@@ -296,6 +339,10 @@ def render(report: dict) -> str:
         f"  headroom        {report['disk']['free_gb']:.1f} GB free on the archive's filesystem",
         "",
     ]
+    if report.get("annotations"):
+        a = report["annotations"]
+        out.append(f"  annotations     {a['path']} ({a['values']} filename values, header {a['header'][:8]})")
+        out.append("")
     for name, info in (report.get("csvs") or {}).items():
         out.append(f"  {name}: {info.get('header', [])[:9]}  ({info.get('rows')} rows)")
     if not report.get("csvs"):
@@ -334,10 +381,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default=None, help="write the fingerprint JSON here")
     parser.add_argument("--escalate", nargs="?", const="audit/split_escalation.md", default=None,
                         help="write the D28 escalation if the split or mapping is unresolved")
+    parser.add_argument("--annotations", default=None,
+                        help="official data_summary.csv on disk, for the split/mapping check")
     parser.add_argument("--skip-crc", action="store_true", help="skip the CRC-32 pass (faster, weaker)")
     args = parser.parse_args(argv)
 
-    report = fingerprint(args.zip, deep_crc=not args.skip_crc)
+    report = fingerprint(args.zip, deep_crc=not args.skip_crc, annotations=args.annotations)
     print(render(report))
 
     if args.out:

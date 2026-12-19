@@ -11,18 +11,19 @@ the protocol, decision record and negative findings that explain what is not.
 
 | | |
 |---|---|
-| Verification | **189 tests · 7 gates · 0 failures** (`python tools/m1_verify.py`) |
+| Verification | **215 tests · 7 gates · 0 failures** (`python tools/m1_verify.py`) |
 | Dependencies | **none** — stdlib only, by decision (D29); no NumPy, pandas, pytest, FAISS or PyTorch |
-| Dataset | **not included, not yet acquired** — FairVLMed, CC BY-NC-ND 4.0 |
+| Dataset | **not included** — FairVLMed, CC BY-NC-ND 4.0; acquired and audited on the operator's machine |
 | GPU | none required for the current tree; see [Hardware](#hardware-rtx-2050-4-gb) |
-| Status | S0, S2, S5-core, S6, S7, S8-core, S9-core done · **S1 blocked on data** · **S3/S4/S9/S10/S11 not started** |
+| Status | S0, S2, S5-core, S6, S7, S8-core, S9-core done · **S1 audit closed** (data acquired off-repo) · **S3/S4/S9/S10/S11 not started** |
 
 ## Quick start
 
 ```bash
-python3 tools/m1_verify.py          # 189 tests, 7 gates; exit 0 required
+python3 tools/m1_verify.py          # 215 tests, 7 gates; exit 0 required
 python3 tools/benchmark_index.py    # full-size synthetic index benchmark (~17 s)
-python3 tools/preflight_dataset.py  # S1 read-only preflight (--zip / --dataset-root)
+python3 tools/preflight_dataset.py  # S1 read-only preflight (--zip / --dataset-root / --annotations)
+python3 tools/audit_dataset.py     # S1 dataset audit: CSV vs tree, NPZ structure, labels
 ```
 
 Windows: see **[WINDOWS_MIGRATION.md](WINDOWS_MIGRATION.md)** — `set PYTHONUTF8=1` first, or a
@@ -36,7 +37,7 @@ subset implemented here, with their gate.
 | Stage | Deliverable | Gate | Status |
 |---|---|---|---|
 | S0 | Scaffolding, pin, provenance, environment audit | — | **done** |
-| S1 | FairVLMed ingest | G-DATA | **blocked** — preflight/fingerprint tooling complete; no archive acquired (D28) |
+| S1 | FairVLMed ingest + audit | G-DATA | **audit closed** — data acquired and validated on the operator's machine; canonical `images/`+manifest ingest not implemented |
 | S2 | Annotation adapter, reconciliation | G-SPLIT | **done** |
 | **S3** | **Model loader & fingerprint** | — | **NOT STARTED** — needs `torch` + `open-clip-torch` + weights |
 | **S4** | **Embedding pipeline** | — | **NOT STARTED** — depends on S3 and on S1 data |
@@ -74,12 +75,21 @@ As a result: index dumps, embedding files, checkpoints and any data-derived arte
 repository (`.gitignore` blocks `artifacts/`, `data/`, `runs/`, `*.npy`, `*.npz`). The upstream code
 is MIT, but **that licence covers code only and does not extend to the data**.
 
-Acquisition status: **blocked**. The archive (≈2.67 GB, size unverified) could not be fetched from
-the build sandbox because `huggingface.co` was unreachable; no checksum is published upstream. The
-read-only verifier is ready — `make m1-fingerprint ZIP=…` records size, SHA-256, per-entry CRC-32,
-split resolution and the annotation→NPZ mapping without extracting a byte. If the official split or
-mapping cannot be established from published artefacts, **S1 halts** and D28 requires
-`audit/split_escalation.md` instead of a guess.
+Acquisition status: **complete on the operator's machine, verified by audit, absent from this
+repository.** 10,000 NPZ were extracted into `Training` / `Validation` / `Test` (7,000 / 1,000 /
+2,000) with `data_summary.csv` kept in a separate `annotations` directory. `tools/audit_dataset.py`
+verifies that layout against the CSV: unique filenames, exact set equality (zero missing, zero
+extra), per-split counts, directory↔`use` agreement, NPZ member sets and image geometry, the
+tolerated U1/U2 age-width variation, and per-file glaucoma agreement between the NPZ and the CSV.
+See `docs/S1_DATASET_RESOLUTION.md` — including which numbers were measured here (none) and which
+were reported by the operator (all of them).
+
+The archive itself (≈2.67 GB, no upstream checksum published) still has no recorded fingerprint in
+this repository, and could not be fetched from the build sandbox because `huggingface.co` was
+unreachable. `make m1-fingerprint ZIP=…` records size, SHA-256 and per-entry CRC-32 without
+extracting a byte. If the official split or mapping cannot be established from published artefacts,
+**S1 halts** and D28 requires `audit/split_escalation.md` instead of a guess — the resolution now
+written to that path **preserves** any prior escalation rather than deleting it.
 
 ## Paper methodology vs released implementation
 
@@ -141,10 +151,11 @@ this project could do.
 ```
 docs/        feasibility report · M1 retrieval spec · decision record (D01–D31, K01–K14)
              stage reports: S0/S2/S6/S7 · S5 · S8 · S9 · S1 preflight · S1 download
+             S1_DATASET_RESOLUTION.md — the acquisition/audit resolution (D28 supersession)
 m1/          config.py (every scientific constant) · data/ · eval/ · retrieval/ · experiment/
-m1/tests/    10 gate modules + 2 fixture modules → 189 tests across 7 gates
+m1/tests/    11 gate modules + 2 fixture modules → 215 tests across 7 gates
 tools/       m1_verify (stdlib gate harness) · benchmark_index · preflight_dataset
-             fingerprint_archive · m1_vendor.sh
+             fingerprint_archive · audit_dataset · m1_vendor.sh
 vendor/PIN   upstream commit 45ceed33eef4c443e5af3313da391f5edf6c16db
 Makefile     m1-verify · m1-bench · m1-preflight · m1-fingerprint · m1-env · m1-vendor
 ```
@@ -157,7 +168,7 @@ then `docs/M1_DECISION_RECORD.md` (every choice, with its rationale and status),
 
 | Gate | Tests | Covers |
 |---|---|---|
-| G-DATA | 28 | split/join resolution, archive fingerprinting, D28 escalation |
+| G-DATA | 54 | split/join resolution, archive fingerprinting, dataset audit, D28 escalation |
 | G-SPLIT | 32 | canonical records, five-fold partitioning, leakage guards |
 | G-TRAIN | 27 | run manifest, experiment state machine |
 | G-METRICS | 12 | Recall@K, MRR, kNN-AUROC, balanced accuracy, macro-F1, baselines |
@@ -172,8 +183,8 @@ every scientific constant and may only be appended to: a diff there **is** a pro
 
 | Verified on | Result |
 |---|---|
-| Debian 12, Python 3.11.2, 2 vCPU, no packages | 189/189 |
-| Windows, Python 3.10.0 | 189/189 (reported by the migrating machine) |
+| Debian 12, Python 3.11.2, 2 vCPU, no packages | 215/215 |
+| Windows, Python 3.10.0 | 189/189 before the S1 audit (+26 tests added here; re-run to confirm 215) |
 
 `pyproject.toml` still declares `requires-python = ">=3.11"`, which the 3.10.0 run contradicts. No
 3.11-only syntax is used (scanned for `tomllib`, `Self`, `ExceptionGroup`, `TaskGroup`,

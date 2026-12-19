@@ -1,7 +1,7 @@
 # Windows setup and migration
 
 Everything here runs on **Windows with a bare Python interpreter** — no packages, no CUDA, no
-virtualenv, no WSL. Verified on Windows with Python 3.10.0 (189/189 tests) and on Debian with
+virtualenv, no WSL. Verified on Windows with Python 3.10.0 (189/189 before the S1 audit) and on Debian with
 3.11.2. `pyproject.toml` still declares `>=3.11`; see [Troubleshooting](#troubleshooting).
 
 ---
@@ -56,7 +56,7 @@ Reproduced during packaging:
 ```
 PYTHONIOENCODING=cp437   → exit 1   UnicodeEncodeError: '\u2014'
 PYTHONIOENCODING=cp1252  → exit 0   (em dash exists in cp1252, so this happens to work)
-PYTHONUTF8=1             → exit 0   PASS — 189 tests, 7 gates, 0 failures
+PYTHONUTF8=1             → exit 0   PASS — all gates, 0 failures
 ```
 
 Set it per session:
@@ -82,10 +82,10 @@ python tools\m1_verify.py
 Expected final line:
 
 ```
-GATE RESULT: PASS — 189 tests, 7 gates, 0 failures
+GATE RESULT: PASS — 215 tests, 7 gates, 0 failures
 ```
 
-Per-gate counts: G-DATA 28 · G-SPLIT 32 · G-TRAIN 27 · G-METRICS 12 · G-INDEX 34 · G-ADAPT 16 ·
+Per-gate counts: G-DATA 54 · G-SPLIT 32 · G-TRAIN 27 · G-METRICS 12 · G-INDEX 34 · G-ADAPT 16 ·
 G-FREEZE 40. A failure here means the tree is incomplete or was edited — compare against a fresh
 clone before changing anything.
 
@@ -103,6 +103,28 @@ under Git Bash / MSYS2 / WSL. Every target has a direct Python equivalent:
 | `make m1-fingerprint ZIP=dataset.zip` | `python tools\fingerprint_archive.py --zip D:\data\FairVLMed\dataset.zip --out artifacts\data\archive_fingerprint.json` |
 | `make m1-env` | `python -VV` + the one-liner in §2 |
 | `make m1-vendor` | Git Bash/WSL only — clones upstream, needs network |
+
+## 5a. Audit the acquired dataset
+
+Once the tree exists (§6), the S1 audit re-derives every claim about it from the files themselves —
+nothing is taken on trust, and nothing is written into the dataset:
+
+```bat
+set PYTHONUTF8=1
+python tools\audit_dataset.py ^
+  --dataset-root D:\data\FairVLMed\extracted ^
+  --annotations  D:\data\FairVLMed\annotations\data_summary.csv ^
+  --image-member slo_fundus.npy --image-shape 664x512 --image-dtype u1 --members 8 ^
+  --json audit\s1_dataset_audit.json ^
+  --resolution audit\split_escalation.md
+```
+
+Expected: six `[PASS]` checks and `STATUS PASS` (exit 0) — unique filenames, file set equal to the
+CSV, 7,000 / 1,000 / 2,000, directory↔`use` agreement, NPZ structure with the tolerated U1/U2 age
+width, and per-file glaucoma agreement. Exit 2 lists the failing checks by name; exit 3 is a bad path.
+
+The `--resolution` document **supersedes** `audit\split_escalation.md` while preserving any earlier
+escalation verbatim underneath a `Historical record` heading. `audit/` stays out of Git.
 
 ## 6. Where the data goes
 
@@ -136,6 +158,9 @@ Never `git add` anything under `D:\data\`; `.gitignore` blocks `artifacts/`, `da
 | Tests pass but a file is missing from git | unanchored `.gitignore` rule | `git check-ignore -v <path>`; `data/` is anchored to `/data/` for this reason |
 | `git status` shows every file modified | CRLF conversion | `git config core.autocrlf false` |
 | Long path errors during clone | Windows MAX_PATH | enable long paths (`git config --global core.longpaths true`) |
+| Audit: `no unique 0/1 member ... specify --label-member` | several NPZ members are 0/1 flags | pass the real one, e.g. `--label-member glaucoma.npy`; the audit refuses to guess |
+| Audit: `illegal dtype` / `member counts` / `image member varies` | a file is corrupt or foreign | re-extract that file; the message names it |
+| Audit: `unknown values ['holdout']` in the CSV `use` column | unexpected split token | inspect `data_summary.csv`; tokens are `Training`/`Validation`/`Test` (case-insensitive) |
 | Slow test run / AV interference | Defender scanning `__pycache__` | exclude the repo folder, or accept it — runtime is ~1 s |
 
 ## 8. What not to expect

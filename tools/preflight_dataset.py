@@ -168,12 +168,23 @@ def analyze_tree(root: str | Path, *, max_npz: int = 20000) -> dict:
 # --------------------------------------------------------------------------- #
 # Decision
 # --------------------------------------------------------------------------- #
+def read_csv_rows(path: str | Path, *, max_bytes: int = 64 << 20) -> int:
+    """Count data rows without loading the file into memory twice."""
+    rows = 0
+    with Path(path).open("r", encoding="utf-8-sig", errors="replace") as handle:
+        for index, line in enumerate(handle):
+            if index and line.strip():
+                rows += 1
+    return rows
+
+
 def preflight(
     *,
     roots: list[str | Path] | None = None,
     zip_path: str | Path | None = None,
     dataset_root: str | Path | None = None,
     escalate_path: str | Path | None = None,
+    annotations: str | Path | None = None,
 ) -> dict:
     """Assemble the evidence and decide. Returns a report dict; never downloads."""
     roots = roots or [ROOT]
@@ -186,9 +197,23 @@ def preflight(
         "tree": None,
         "split": None,
         "join_column": None,
+        "annotations": None,
         "status": "unknown",
         "messages": [],
     }
+
+    # The official annotation CSV may live outside the extracted tree — that is the
+    # layout on the acquisition machine. It is read, never copied into the tree.
+    if annotations is not None:
+        source = Path(annotations).expanduser()
+        if source.is_file():
+            report["annotations"] = {
+                "path": str(source),
+                "header": read_csv_header(source),
+                "rows": read_csv_rows(source),
+            }
+        else:
+            report["messages"].append(f"annotation CSV not found: {source}")
 
     if zip_path is not None:
         archive = Path(zip_path).expanduser()
@@ -207,6 +232,8 @@ def preflight(
     if report["zip"]:
         directory_names = report["zip"]["directory_names"]
         counts = dict(report["zip"]["npz_counts"])
+    if report["annotations"] and not header:
+        header = report["annotations"]["header"]
     if report["tree"] and report["tree"].get("exists"):
         directory_names = directory_names or report["tree"]["entries"]
         counts = {
@@ -253,6 +280,10 @@ def preflight(
             target.write_text(body, encoding="utf-8")
             report["escalation_written"] = str(target)
 
+    if report["join_column"] is None and report["annotations"] and detect_join_column(header):
+        column = detect_join_column(header)
+        report["join_column"] = {"csv": report["annotations"]["path"], "column": column, "header": header}
+
     if report["tree"] and report["tree"].get("exists"):
         for name, info in (report["tree"].get("csvs") or {}).items():
             if name.endswith("notes.csv"):
@@ -282,6 +313,10 @@ def render(report: dict) -> str:
     present = {k: v for k, v in report["candidates"].items() if v}
     out.append(f"  already present {present if present else 'none of ' + ', '.join(PRESENCE_PATTERNS)}")
 
+    if report["annotations"]:
+        a = report["annotations"]
+        out += ["", f"  annotations     {a['path']} ({a['rows']} rows)",
+                f"    header        {a['header'][:9]}"]
     if report["zip"]:
         z = report["zip"]
         out += [
@@ -340,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset-root", default=None, help="path to an already-extracted tree")
     parser.add_argument("--escalate", nargs="?", const="audit/split_escalation.md", default=None,
                         help="write the D28 escalation if the split cannot be resolved")
+    parser.add_argument("--annotations", default=None,
+                        help="official data_summary.csv, which may live outside the dataset tree")
     parser.add_argument("--json", default=None, help="write the report as JSON")
     args = parser.parse_args(argv)
 
@@ -348,6 +385,7 @@ def main(argv: list[str] | None = None) -> int:
         zip_path=args.zip,
         dataset_root=args.dataset_root,
         escalate_path=args.escalate,
+        annotations=args.annotations,
     )
     print(render(report))
     if args.json:
