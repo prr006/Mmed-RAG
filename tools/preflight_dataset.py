@@ -85,13 +85,13 @@ def find_candidates(roots: list[str | Path]) -> dict[str, list[str]]:
 
 
 def read_csv_header(path: str | Path, *, max_bytes: int = 65536) -> list[str]:
-    """First CSV row only — enough to see whether a split column exists."""
-    raw = Path(path).read_bytes()[:max_bytes].decode("utf-8-sig", errors="replace")
-    first_line = raw.splitlines()[0] if raw.splitlines() else ""
-    try:
-        return [field.strip() for field in next(csv.reader(io.StringIO(first_line)))]
-    except StopIteration:  # pragma: no cover - empty file
-        return []
+    """The header row, parsed with :mod:`csv` so a quoted name is one column, not two."""
+    with Path(path).open("r", encoding="utf-8-sig", newline="", errors="replace") as handle:
+        reader = csv.reader(handle)
+        try:
+            return [cell.strip() for cell in next(reader)]
+        except StopIteration:
+            return []
 
 
 def analyze_zip(path: str | Path, *, largest: int = 5) -> dict:

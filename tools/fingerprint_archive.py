@@ -28,7 +28,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from m1.data.source import (  # noqa: E402
-    JOIN_COLUMN_CANDIDATES,
     SPLIT_DIRECTORIES,
     JoinUnresolved,
     SplitUnresolved,
@@ -69,7 +68,11 @@ def verify_crc(archive: zipfile.ZipFile) -> dict:
 
 
 def read_csv_member(archive: zipfile.ZipFile, member: str, *, max_bytes: int = 64 << 20) -> dict | None:
-    """Decode one CSV member in memory. Never extracted to disk."""
+    """Decode one CSV member in memory. Never extracted to disk.
+
+    Parsed with :mod:`csv`, not by splitting on commas: the annotation carries free-text clinical
+    notes with commas, quotes and embedded newlines.
+    """
     try:
         info = archive.getinfo(member)
     except KeyError:
@@ -80,32 +83,31 @@ def read_csv_member(archive: zipfile.ZipFile, member: str, *, max_bytes: int = 6
         raw = archive.read(member).decode("utf-8-sig", errors="replace")
     except zipfile.BadZipFile:            # damaged member: report, never crash
         return {"name": member, "header": [], "error": "bad-crc"}
-    rows = [line.rstrip("\r") for line in raw.splitlines() if line.strip()]
-    if not rows:
+    reader = csv.reader(io.StringIO(raw, newline=""))
+    try:
+        header = [cell.strip() for cell in next(reader)]
+    except StopIteration:
         return {"name": member, "header": [], "rows": 0}
-    header = [cell.strip().strip('"') for cell in rows[0].split(",")]
-    return {"name": member, "header": header, "rows": len(rows) - 1}
+    rows = sum(1 for row in reader if row and any(cell.strip() for cell in row))
+    return {"name": member, "header": header, "rows": rows}
 
 
 def filename_values(archive: zipfile.ZipFile, member: str, column: str) -> list[str] | None:
-    """Values of the join column, in memory. Small quoted-CSV aware enough for one column."""
+    """Values of the join column, in memory, parsed as CSV (quoted fields respected)."""
     try:
         raw = archive.read(member).decode("utf-8-sig", errors="replace")
     except (KeyError, zipfile.BadZipFile):
         return None
-    lines = [line.rstrip("\r") for line in raw.splitlines() if line.strip()]
-    if not lines:
+    reader = csv.reader(io.StringIO(raw, newline=""))
+    try:
+        header = [cell.strip() for cell in next(reader)]
+    except StopIteration:
         return []
-    header = [cell.strip().strip('"') for cell in lines[0].split(",")]
-    if column not in header:
+    folded = {name.lower(): index for index, name in enumerate(header)}
+    if column.lower() not in folded:
         return None
-    index = header.index(column)
-    values: list[str] = []
-    for line in lines[1:]:
-        cells = line.split(",")
-        if index < len(cells):
-            values.append(cells[index].strip().strip('"'))
-    return values
+    index = folded[column.lower()]
+    return [row[index].strip() for row in reader if index < len(row)]
 
 
 def read_csv_column(path: str | Path, column: str, *, max_bytes: int = 64 << 20) -> tuple[str, list[str]]:

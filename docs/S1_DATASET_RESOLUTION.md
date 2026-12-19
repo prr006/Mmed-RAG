@@ -49,16 +49,22 @@ lives, in place, without copying it.
 rejects an `id_range` provenance outright, and `audit()` takes no identifier argument — the shortcut
 does not exist in the code, so it cannot have been taken (requirement 6, D01).
 
-## 3. The six checks
+## 3. The eight checks
 
 | # | Check | Passes when | Fails on |
 |---|---|---|---|
 | 1 | filenames unique | no duplicate or blank `filename` | two rows naming one file |
-| 2 | file set matches CSV | disk set == annotated set | any ghost row or stray file |
-| 3 | split counts | 7,000 / 1,000 / 2,000 exactly | any drift |
-| 4 | directory vs CSV `use` | every file sits where its `use` says | displaced file, unknown `use` token, absent split column (D28) |
-| 5 | NPZ structure | constant member set and count; constant image geometry; any dtype variation confined to unsigned integer widths | member added/removed, image reshaped, a dtype changing between kinds |
-| 6 | glaucoma label agreement | NPZ scalar == CSV token, every file | any mismatch, any unrecognised token, any ambiguous label member |
+| 2 | file set matches CSV | disk set == annotated set | any ghost row or stray file (case-only differences named separately) |
+| 3 | no stray NPZ outside the split directories | every `.npz` lives under Training/Validation/Test | a file at the root, in `Extra/`, or in any non-split folder |
+| 4 | no duplicate filenames across splits | every basename appears once | the same name in two split directories |
+| 5 | split counts | 7,000 / 1,000 / 2,000 exactly | any drift |
+| 6 | directory vs CSV `use` | every file sits where its `use` says | displaced file, unknown `use` token, one token mapping to two splits, absent split column (D28), or nothing cross-checked |
+| 7 | NPZ structure | constant member set and count; constant image geometry; any dtype variation confined to unsigned integer widths; no duplicate members | member added/removed, image reshaped, a dtype changing between kinds, a repeated member name, an unreadable archive |
+| 8 | glaucoma label agreement | NPZ scalar == CSV token, every file | any mismatch, any unrecognised token, any ambiguous label member |
+
+Checks 3 and 4 exist because set comparisons hide things: two files with the same basename in
+different splits collapse to one element, and a file outside the canonical directories never
+enters the comparison at all. Both produced a clean-looking report on a tree that was not clean.
 
 Two of these deserve a note.
 
@@ -86,13 +92,13 @@ python tools\audit_dataset.py ^
   --resolution audit\split_escalation.md
 ```
 
-Expected: six `[PASS]` lines, `STATUS PASS`, exit 0. Any `[FAIL]` names the check and the offending
+Expected: eight `[PASS]` lines, `STATUS PASS`, exit 0. Any `[FAIL]` names the check and the offending
 files; exit 2. Exit 3 means a path is wrong. `--limit N` audits a sample and says so, loudly —
 a sampled run does not close S1.
 
 ## 5. What Arena verified (the instrument, not the data)
 
-`make m1-verify` → **224 tests, 7 gates, 0 failures**. G-DATA grew from 28 to 63 tests and now
+`make m1-verify` → **250 tests, 7 gates, 0 failures**. G-DATA grew from 28 to 89 tests and now
 covers: NPY/NPZ header decoding without NumPy, the 64-element payload refusal, duplicate rows,
 ghost rows, stray files, count drift, displaced files, unknown `use` tokens, an absent split column
 (D28), width-only dtype tolerance, illegal dtype variation, member-count drift, image geometry
@@ -126,6 +132,34 @@ Two behaviours were deliberately kept and one tightened:
 * **Tightened:** error messages no longer echo row content. The file holds patient-facing clinical
   notes, and exception text lands in logs and CI output; the message now names the record number
   and the cell counts only. Header validation also rejects blank and duplicated column names.
+
+## 5b. The hardening pass (2026-12-19)
+
+After the first real run, fixes were being made one failure at a time — each real run found the
+next avoidable assumption. That order was inverted: every S1 file was reviewed against a named list
+of failure modes, each was given a disposition (fixed / supported / rejected / out of scope), and
+the result was proved on a **10,000-record synthetic tree** before asking the operator for another
+run.
+
+The full register lives in [`S1_HARDENING.md`](S1_HARDENING.md). What it changed, in one line each:
+
+* **NPY format v1, v2 and v3** are all read (v3 and any v2 header over 4 KiB were rejected outright;
+  header length is now read, not guessed, and capped at 1 MiB).
+* **Two new checks** (stray files, duplicate basenames) and three non-vacuous ones — an empty or
+  mis-rooted tree can no longer report a clean result.
+* The tree scan is **recursive**; a file nested inside `Training/` is a training file, not invisible.
+* Structured, unicode and byte-string dtypes are **reported and refused**, never decoded as numbers.
+* Duplicate members inside an archive and archives above 1,024 members are **refused** (the old
+  reader silently truncated at 64, which mis-reported the member count).
+* A corrupt file **fails its check instead of aborting the run**, and the CLI prints a message with
+  no traceback.
+* The preflight and in-archive CSV readers now use `csv` like the audit does — the same defect class
+  the first real run exposed, still present in two tools nobody had pointed at a quoted row.
+
+Measured on the synthetic 10k tree: **PASS in 5.5 s wall, 37 MB peak RSS**, byte-identical reports
+across runs, tree hashes unchanged before and after, and single injected faults (flipped label,
+stray file, truncated archive, one file rewritten as NPY v3) each caught — the v3 rewrite still
+passes, as it should.
 
 ## 6. Escalation supersession (D28)
 

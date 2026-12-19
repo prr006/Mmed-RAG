@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from m1.data.audit import AuditError, audit, render, render_resolution  # noqa: E402
+from m1.data.npz import NpzError  # noqa: E402
 
 RESOLUTION_TITLE = "# S1 — split and mapping resolution"
 HISTORY_HEADING = "## Historical record — prior escalation (preserved verbatim)"
@@ -112,6 +113,14 @@ def main(argv: list[str] | None = None) -> int:
     except AuditError as exc:
         print(f"audit could not run: {exc}", file=sys.stderr)
         return 2
+    except NpzError as exc:
+        # A single malformed file must never produce a traceback: the audit reports, it does not
+        # crash, and the message never echoes row content.
+        print(f"audit could not run: unreadable NPZ — {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"audit could not run: filesystem error — {exc}", file=sys.stderr)
+        return 3
 
     print(render(report))
     if args.limit:

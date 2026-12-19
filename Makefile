@@ -5,7 +5,7 @@
 
 PY ?= python3
 
-.PHONY: help m1-verify m1-verify-v m1-bench m1-vendor m1-env m1-preflight m1-fingerprint clean
+.PHONY: help m1-verify m1-verify-v m1-bench m1-vendor m1-env m1-preflight m1-fingerprint m1-synthetic clean
 
 help:
 	@echo "make m1-verify     run every S2/S6/S7 gate (no data, no GPU)"
@@ -14,6 +14,7 @@ help:
 	@echo "make m1-preflight  S1 read-only: source, licence, disk, presence, split evidence"
 	@echo "make m1-fingerprint S1 conditions 4-9 on the archive (ZIP=...): size, sha256, CRC, mapping"
 	@echo "make m1-audit      S1 dataset audit (DATASET=... ANNOTATIONS=...)"
+	@echo "make m1-synthetic  build a 10k-record synthetic tree for rehearsal (SYNTH=...)"
 	@echo "make m1-env        print the environment S0 certified (read-only)"
 	@echo "make m1-vendor     clone + pin-check the upstream repo (needs network)"
 	@echo "make clean         remove caches (never touches docs/)"
@@ -24,6 +25,7 @@ ANNOTATIONS ?=
 MEMBERS ?= 8
 IMAGE_SHAPE ?=
 IMAGE_DTYPE ?=
+SYNTH ?=
 
 m1-preflight:  ## S1 read-only preflight. Optional: ZIP=path/to/dataset.zip DATASET=path/to/tree
 	@args=""; \
@@ -46,6 +48,10 @@ m1-audit:  ## S1 dataset audit (needs the data): DATASET=... ANNOTATIONS=... [IM
 	   $(if $(IMAGE_SHAPE),--image-shape $(IMAGE_SHAPE)) $(if $(IMAGE_DTYPE),--image-dtype $(IMAGE_DTYPE)) \
 	   --members $(MEMBERS) --json artifacts/data/s1_dataset_audit.json \
 	   --resolution audit/split_escalation.md
+
+m1-synthetic:  ## build a synthetic FairVLMed-shaped tree for a rehearsal (needs SYNTH=...)
+	@test -n "$(SYNTH)" || { echo "usage: make m1-synthetic SYNTH=/tmp/synthetic-fairvlmed"; exit 64; }; \
+	 python3 tools/synthetic_dataset.py --dest "$(SYNTH)" --records 10000
 
 m1-verify:
 	$(PY) tools/m1_verify.py

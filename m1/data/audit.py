@@ -31,6 +31,7 @@ from typing import Iterable, Mapping, Sequence
 
 from m1 import config
 from m1.data.npz import (
+    NUMERIC_KINDS,
     SMALL_ARRAY,
     WIDTH_VARIABLE_KINDS,
     NpzError,
@@ -41,7 +42,6 @@ from m1.data.npz import (
 )
 from m1.data.schema import M1Error
 from m1.data.source import (
-    SPLIT_DIRECTORIES,
     detect_join_column,
     detect_split_column,
     match_split_directories,
@@ -197,17 +197,50 @@ def load_annotations(
     )
 
 
-def scan_tree(root: str | Path) -> dict[str, list[str]]:
-    """Canonical split -> sorted ``.npz`` basenames, by directory membership only."""
+def scan_tree_paths(root: str | Path) -> dict[str, list[Path]]:
+    """Canonical split -> sorted NPZ paths, by directory membership only.
+
+    Recursive: a file nested one level inside ``Training/`` is still a training file, and
+    silently ignoring it would make the membership check pass on an incomplete tree.
+    """
     base = Path(root).expanduser()
     if not base.is_dir():
         raise AuditError(f"dataset root not found: {base}")
     directories = match_split_directories([p.name for p in base.iterdir() if p.is_dir()])
-    found = {}
+    found: dict[str, list[Path]] = {}
     for split, directory in directories.items():
-        folder = base / directory
-        found[split] = sorted(p.name for p in folder.iterdir() if p.suffix.lower() == ".npz" and p.is_file())
+        found[split] = sorted(
+            p for p in (base / directory).rglob("*") if p.is_file() and p.suffix.lower() == ".npz"
+        )
     return found
+
+
+def scan_tree(root: str | Path) -> dict[str, list[str]]:
+    """Canonical split -> sorted ``.npz`` basenames, by directory membership only."""
+    return {split: [p.name for p in paths] for split, paths in scan_tree_paths(root).items()}
+
+
+def find_stray_files(root: str | Path) -> list[Path]:
+    """NPZ files anywhere under the root that are *not* inside a canonical split directory.
+
+    The membership check compares the CSV against the three split directories. A file sitting in
+    ``extracted/`` or ``extracted/Extra/`` therefore never enters that comparison and the audit
+    would report "zero extra" on a tree that has extras. This is what finds them.
+    """
+    base = Path(root).expanduser()
+    if not base.is_dir():
+        return []
+    directories = {name.lower() for name in match_split_directories(
+        [p.name for p in base.iterdir() if p.is_dir()]
+    ).values()}
+    stray = []
+    for path in sorted(base.rglob("*")):
+        if not path.is_file() or path.suffix.lower() != ".npz":
+            continue
+        relative = path.relative_to(base).parts
+        if not relative or relative[0].lower() not in directories:
+            stray.append(path)
+    return stray
 
 
 # --------------------------------------------------------------------------- #
@@ -239,14 +272,57 @@ def check_membership(table: AnnotationTable, tree: Mapping[str, Sequence[str]]) 
     missing = sorted(annotated - present)
     extra = sorted(present - annotated)
     ok = not missing and not extra
+    # A case-only difference is still a mismatch (the join is verbatim), but it is the single
+    # most confusing failure to debug, so say it out loud instead of leaving two mystery lists.
+    folded_present = {name.lower() for name in present}
+    folded_annotated = {name.lower() for name in annotated}
+    case_only = sorted(
+        name for name in missing if name.lower() in folded_present
+    ) + sorted(name for name in extra if name.lower() in folded_annotated)
     return Check(
         "file set matches CSV",
         ok,
         f"{len(present)} files on disk, {len(annotated)} annotated, "
-        f"{len(missing)} missing, {len(extra)} extra",
+        f"{len(missing)} missing, {len(extra)} extra"
+        + (f"; {len(case_only)} differ only by case" if case_only else ""),
         {"on_disk": len(present), "annotated": len(annotated),
          "missing": missing[:10], "extra": extra[:10],
-         "missing_count": len(missing), "extra_count": len(extra)},
+         "missing_count": len(missing), "extra_count": len(extra),
+         "case_only": case_only[:10], "case_only_count": len(case_only)},
+    )
+
+
+def check_no_stray_files(stray: Sequence[Path], *, root: Path | None = None) -> Check:
+    """Every NPZ lives in a split directory. A file elsewhere is unaccounted-for data."""
+    shown = []
+    for path in stray[:10]:
+        shown.append(path.name if root is None else str(path.relative_to(root)))
+    return Check(
+        "no stray NPZ outside the split directories",
+        not stray,
+        "0 stray files" if not stray else f"{len(stray)} NPZ outside Training/Validation/Test",
+        {"stray_count": len(stray), "examples": shown},
+    )
+
+
+def check_duplicate_basenames(tree: Mapping[str, Sequence[str]]) -> Check:
+    """No filename appears twice across splits.
+
+    Set comparisons hide this: two ``data_00001.npz`` files in different splits collapse to one
+    element, so the membership check sees no problem while the label check silently reads one of
+    them. Duplicates are therefore counted explicitly.
+    """
+    seen: dict[str, list[str]] = {}
+    for split, names in tree.items():
+        for name in names:
+            seen.setdefault(name, []).append(split)
+    duplicates = {name: splits for name, splits in seen.items() if len(splits) > 1}
+    return Check(
+        "no duplicate filenames across splits",
+        not duplicates,
+        f"{len(seen)} distinct basenames, {len(duplicates)} repeated",
+        {"duplicates": {name: sorted(splits) for name, splits in sorted(duplicates.items())[:10]},
+         "duplicate_count": len(duplicates)},
     )
 
 
@@ -290,16 +366,21 @@ def check_directory_use(table: AnnotationTable, tree: Mapping[str, Sequence[str]
         if here is not None and here != canonical:
             mismatches.append(f"{name}: directory={here} csv={raw}")
     inconsistent = {raw: sorted(splits) for raw, splits in mapping.items() if len(splits) > 1}
-    ok = not mismatches and not unknown and not inconsistent
+    annotated_names = set(table.get(table.filename_column))
+    placed = sum(1 for name in location if name in annotated_names)
+    # A check that cross-checked nothing must not pass: an empty tree (wrong root, failed
+    # extraction) would otherwise report "0 displaced files" as a success.
+    ok = not mismatches and not unknown and not inconsistent and placed > 0
     detail = ", ".join(f"{raw}->{next(iter(sorted(v)))}" for raw, v in sorted(mapping.items()))
     return Check(
         "directory vs CSV use",
         ok,
-        f"use values {detail or 'none'}; {len(mismatches)} displaced files"
+        f"use values {detail or 'none'}; {placed} files cross-checked, {len(mismatches)} displaced"
         + (f"; unknown values {sorted(unknown)}" if unknown else ""),
         {"mapping": {raw: sorted(v) for raw, v in mapping.items()},
          "mismatches": mismatches[:10], "mismatch_count": len(mismatches),
-         "unknown_values": sorted(unknown), "inconsistent_values": inconsistent},
+         "unknown_values": sorted(unknown), "inconsistent_values": inconsistent,
+         "cross_checked": placed},
     )
 
 
@@ -325,6 +406,7 @@ def check_structure(
     other_kinds: dict[str, set[str]] = {}
     kind_examples: dict[str, list[str]] = {}
     errors: list[str] = []
+    duplicate_members: list[str] = []
 
     for path in selected:
         try:
@@ -332,6 +414,8 @@ def check_structure(
         except NpzError as exc:
             errors.append(str(exc))
             continue
+        if probe.duplicates:
+            duplicate_members.append(f"{path.name}: {list(probe.duplicates)}")
         names = probe.names
         member_counts[len(names)] = member_counts.get(len(names), 0) + 1
         if reference is None:
@@ -355,9 +439,11 @@ def check_structure(
 
     problems: list[str] = []
     if errors:
-        problems.append(f"{len(errors)} unreadable files")
+        problems.append(f"{len(errors)} unreadable file(s)")
     if set(member_counts) != {expected_members}:
         problems.append(f"member counts {member_counts} (expected {expected_members} for every file)")
+    if duplicate_members:
+        problems.append(f"{len(duplicate_members)} files repeat a member name")
     if name_mismatch:
         problems.append(f"{len(name_mismatch)} files with a different member set")
     if len(image_labels) != 1:
@@ -402,6 +488,7 @@ def check_structure(
             "dtype_by_member": {name: sorted(kinds) for name, kinds in sorted(other_kinds.items())},
             "problems": problems,
             "unreadable": errors[:5],
+            "duplicate_members": duplicate_members[:5],
         },
     )
 
@@ -426,19 +513,24 @@ def detect_label_member(
     candidates: set[str] | None = None
     decoded: dict[str, list[int]] = {}
     files = list(paths)[:probe]
+    unreadable: list[str] = []
     for path in files:
-        probe_result = read_npz(path)
+        try:
+            probe_result = read_npz(path)
+        except NpzError as exc:
+            unreadable.append(str(exc))
+            continue
         per_file: set[str] = set()
         for member in probe_result.members:
             if member.name in excluded or member.header.size > SMALL_ARRAY or member.header.size == 0:
                 continue
-            if member.header.kind not in ("u1", "u2", "u4", "u8", "i1", "i2", "i4", "i8"):
-                continue
+            if member.header.kind not in NUMERIC_KINDS:
+                continue                       # text/bytes/structured: never a label
             try:
                 values = read_small_array(path, member.name)
             except NpzError:
                 continue
-            if values and set(values) <= {0, 1}:
+            if values and all(value in (0, 1) for value in values):
                 per_file.add(member.name)
                 decoded.setdefault(member.name, [])
                 decoded[member.name].append(sorted(set(values)))
@@ -448,6 +540,7 @@ def detect_label_member(
     named = [c for c in found if c.rsplit(".", 1)[0].strip().lower() in wanted]
     evidence = {
         "probed_files": [p.name for p in files],
+        "unreadable": unreadable[:5],
         "candidates": found,
         "name_matched": named,
         "values_seen": {name: decoded[name][:3] for name in found},
@@ -467,6 +560,7 @@ def check_labels(
     paths: Sequence[Path],
     *,
     label_member: str | None = None,
+    image_member: str | None = None,
     limit: int | None = None,
 ) -> Check:
     """The glaucoma value inside each NPZ agrees with the CSV, for every file."""
@@ -474,7 +568,11 @@ def check_labels(
         return Check("glaucoma label agreement", False,
                      f"CSV has no glaucoma column (header: {list(table.header)})", {})
     selected = list(paths)[: limit or None]
-    member, evidence = detect_label_member(selected, exclude=())
+    member, evidence = detect_label_member(
+        selected, exclude={image_member} if image_member else ()
+    )
+    if not selected:
+        return Check("glaucoma label agreement", False, "no NPZ files to read", {"compared": 0})
     if label_member is not None:
         member = label_member
     if member is None:
@@ -517,13 +615,14 @@ def check_labels(
     return Check(
         "glaucoma label agreement",
         ok,
-        f"member {member!r}: {checked} files compared, {len(mismatches)} mismatches"
-        + (f", unknown tokens {sorted(unknown_tokens)}" if unknown_tokens else "")
+        f"member {member!r}: {checked} files compared, {len(mismatches)} mismatch(es)"
         + (f", {len(unreadable)} unreadable" if unreadable else "")
+        + (f", unknown tokens {sorted(unknown_tokens)}" if unknown_tokens else "")
         + f"; CSV positives {expected_counts.get(1, 0)}, negatives {expected_counts.get(0, 0)}",
         {"member": member, "compared": checked, "mismatches": mismatches[:10],
          "mismatch_count": len(mismatches), "csv_positive": expected_counts.get(1, 0),
          "csv_negative": expected_counts.get(0, 0), "unknown_tokens": sorted(unknown_tokens),
+         "unreadable": unreadable[:5], "unreadable_count": len(unreadable),
          "detection": evidence},
     )
 
@@ -572,28 +671,38 @@ def audit(
     expected_counts: Mapping[str, int] | None = None,
 ) -> AuditReport:
     """Run every S1 dataset check. Read-only; the tree is never modified."""
+    root = Path(dataset_root).expanduser()
     table = load_annotations(annotations, max_rows=limit)
-    tree = scan_tree(dataset_root)
-    paths = [Path(dataset_root).expanduser() / directory / name
-             for split, directory in sorted(match_split_directories(
-                 [p.name for p in Path(dataset_root).expanduser().iterdir() if p.is_dir()]
-             ).items())
-             for name in tree.get(split, [])]
+    split_paths = scan_tree_paths(dataset_root)
+    tree = {split: [p.name for p in found] for split, found in split_paths.items()}
+    paths = [path for split in sorted(split_paths) for path in split_paths[split]]
+    stray = find_stray_files(dataset_root)
+
+    # The expected member count comes from the data itself unless the caller pinned it. A single
+    # unreadable first file must not abort the audit: it becomes a failing structure check.
+    members = expected_members
+    if members is None:
+        try:
+            members = len(read_npz(paths[0]).names) if paths else 0
+        except NpzError:
+            members = 0
 
     checks = [
         check_unique_filenames(table),
         check_membership(table, tree),
+        check_no_stray_files(stray, root=root),
+        check_duplicate_basenames(tree),
         check_counts(tree, expected_counts),
         check_directory_use(table, tree),
         check_structure(
             paths,
-            expected_members=expected_members or (len(read_npz(paths[0]).names) if paths else 0),
+            expected_members=members,
             image_member=image_member,
             image_shape=image_shape,
             image_kind=image_kind,
             limit=limit,
         ),
-        check_labels(table, paths, label_member=label_member, limit=limit),
+        check_labels(table, paths, label_member=label_member, image_member=image_member, limit=limit),
     ]
     return AuditReport(
         checks=tuple(checks),
