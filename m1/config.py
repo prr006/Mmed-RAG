@@ -151,3 +151,20 @@ def guard_split(name: str, *, allow_val: bool = False) -> str:
             "set and must not be used for training, tuning or model selection"
         )
     return canonical
+
+# --------------------------------------------------------------------------- #
+# S4 retrieval — appended under amendment A1 (S4 rev 3, D32). No constant above
+# this block is modified or removed. See docs/M1_DECISION_RECORD.md D32/D33.
+# --------------------------------------------------------------------------- #
+RETRIEVAL_SCHEMA: Final = "m1.s4.run/1"   # retrieval manifest schema tag (§12)
+EMBED_DIM: Final = 1024                   # [V] both towers of RN50-CC12M
+EMBED_DTYPE: Final = "float32"            # image and text must agree (K16)
+EMBED_TOL: Final = 1e-5                   # |‖v‖ − 1| tolerance at load (spec S4)
+TEXT_COUNT: Final = 7000                  # P1 corpus = gpt4_summary of the train split
+TEXT_CONTEXT_LEN: Final = 77              # CLIP context window; asserted at S4.3a (§7.1)
+RETR_KMAX: Final = 10                     # D18 ranking depth for R@10 / MRR@10;
+                                          # distinct from K_MAX = 9 (D14 arm cap)
+RETR_DIAG_K: Final = (1, 5, 10)           # P@K / nDCG@K diagnostics (U3, non-endpoint)
+CHUNK_ROWS: Final = 512                   # peak score block 512 × N × 8 B (§10)
+RETR_THREADS: Final = 1                   # BLAS threads pinned for tie determinism
+SUBSET_713: Final = "report_bridge_713"   # D18 secondary key (U9); endpoint deferred (§17)
