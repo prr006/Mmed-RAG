@@ -82,10 +82,10 @@ python tools\m1_verify.py
 Expected final line:
 
 ```
-GATE RESULT: PASS — 215 tests, 7 gates, 0 failures
+GATE RESULT: PASS — 224 tests, 7 gates, 0 failures
 ```
 
-Per-gate counts: G-DATA 54 · G-SPLIT 32 · G-TRAIN 27 · G-METRICS 12 · G-INDEX 34 · G-ADAPT 16 ·
+Per-gate counts: G-DATA 63 · G-SPLIT 32 · G-TRAIN 27 · G-METRICS 12 · G-INDEX 34 · G-ADAPT 16 ·
 G-FREEZE 40. A failure here means the tree is incomplete or was edited — compare against a fresh
 clone before changing anything.
 

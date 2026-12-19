@@ -16,6 +16,7 @@ Exit codes
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import io
 import json
@@ -114,20 +115,17 @@ def read_csv_column(path: str | Path, column: str, *, max_bytes: int = 64 << 20)
         return "", []
     if target.stat().st_size > max_bytes:
         return "", []
-    lines = [line.rstrip("\r") for line in target.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-             if line.strip()]
-    if not lines:
-        return "", []
-    header = [cell.strip().strip('"') for cell in lines[0].split(",")]
-    folded = {name.lower(): index for index, name in enumerate(header)}
-    if column.lower() not in folded:
-        return header, []
-    index = folded[column.lower()]
-    values = []
-    for line in lines[1:]:
-        cells = line.split(",")
-        if index < len(cells):
-            values.append(cells[index].strip().strip('"'))
+    with target.open("r", encoding="utf-8-sig", newline="", errors="replace") as handle:
+        reader = csv.reader(handle)
+        try:
+            header = [cell.strip() for cell in next(reader)]
+        except StopIteration:
+            return "", []
+        folded = {name.lower(): index for index, name in enumerate(header)}
+        if column.lower() not in folded:
+            return header, []
+        index = folded[column.lower()]
+        values = [row[index].strip() for row in reader if index < len(row)]
     return header, values
 
 

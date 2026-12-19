@@ -169,11 +169,17 @@ def analyze_tree(root: str | Path, *, max_npz: int = 20000) -> dict:
 # Decision
 # --------------------------------------------------------------------------- #
 def read_csv_rows(path: str | Path, *, max_bytes: int = 64 << 20) -> int:
-    """Count data rows without loading the file into memory twice."""
+    """Count data records.
+
+    Counting *lines* would overcount: these CSVs carry free-text notes with quoted newlines, and
+    one record can span several physical lines. Only ``csv.reader`` knows where a record ends.
+    """
     rows = 0
-    with Path(path).open("r", encoding="utf-8-sig", errors="replace") as handle:
-        for index, line in enumerate(handle):
-            if index and line.strip():
+    with Path(path).open("r", encoding="utf-8-sig", newline="", errors="replace") as handle:
+        reader = csv.reader(handle)
+        next(reader, None)                       # header
+        for row in reader:
+            if row and any(cell.strip() for cell in row):
                 rows += 1
     return rows
 

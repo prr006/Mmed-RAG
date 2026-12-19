@@ -92,7 +92,7 @@ a sampled run does not close S1.
 
 ## 5. What Arena verified (the instrument, not the data)
 
-`make m1-verify` → **215 tests, 7 gates, 0 failures**. G-DATA grew from 28 to 54 tests and now
+`make m1-verify` → **224 tests, 7 gates, 0 failures**. G-DATA grew from 28 to 63 tests and now
 covers: NPY/NPZ header decoding without NumPy, the 64-element payload refusal, duplicate rows,
 ghost rows, stray files, count drift, displaced files, unknown `use` tokens, an absent split column
 (D28), width-only dtype tolerance, illegal dtype variation, member-count drift, image geometry
@@ -102,6 +102,30 @@ the external-CSV workflow end to end, resolution supersession without duplicatio
 
 Every fixture is synthesised from `struct` and `zipfile`. **No real image, label or patient record
 exists in this repository or in its test suite.**
+
+### 5a. Defect found by the first real-dataset run
+
+The first run against the actual CSV failed immediately:
+
+```
+audit could not run: ragged row (30 cells vs 11 columns): 'data_00001.npz,56.56,female,...
+"ms. PERSON is a 5\''
+```
+
+The reader split on commas. The release's `data_summary.csv` carries a free-text clinical `note`
+column — commas, apostrophes, doubled quotes and embedded newlines — so every row was shredded.
+The fix is not a tolerance, it is a correct parser: `csv.reader` with `newline=""` and
+`encoding="utf-8-sig"` (BOM + CRLF), in `audit.py`, `preflight_dataset.py` (header and record
+count) and `fingerprint_archive.py` (external column read).
+
+Two behaviours were deliberately kept and one tightened:
+
+* **Kept:** a genuinely ragged row still fails — an unquoted comma in free text produces 12 cells
+  against an 11-column header, and that is a defect in the file, not something to work around.
+* **Kept:** duplicate-filename detection and every split/label check, unchanged.
+* **Tightened:** error messages no longer echo row content. The file holds patient-facing clinical
+  notes, and exception text lands in logs and CI output; the message now names the record number
+  and the cell counts only. Header validation also rejects blank and duplicated column names.
 
 ## 6. Escalation supersession (D28)
 

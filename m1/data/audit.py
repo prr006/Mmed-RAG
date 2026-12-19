@@ -24,6 +24,7 @@ proof.
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -99,9 +100,42 @@ class AnnotationTable:
 # --------------------------------------------------------------------------- #
 # Inputs
 # --------------------------------------------------------------------------- #
-def _split_csv_line(line: str) -> list[str]:
-    """Minimal CSV split. The released files quote nothing and contain no embedded commas."""
-    return [cell.strip().strip('"') for cell in line.split(",")]
+def _read_csv(target: Path, *, max_rows: int | None = None) -> tuple[list[str], list[list[str]]]:
+    """Parse the annotation CSV with :mod:`csv`, honouring quoting, commas and newlines.
+
+    The released ``data_summary.csv`` contains a free-text ``note`` column: clinical prose with
+    commas, apostrophes, doubled quotes and embedded newlines. Splitting on commas therefore
+    shreds every row (a 30-cell row against an 11-column header), which is exactly what the first
+    real-dataset run reported. ``csv.reader`` is the only correct parser for this file, and
+    ``newline=""`` is required so that a quoted newline is a field, not a record boundary.
+    """
+    with target.open("r", encoding="utf-8-sig", newline="", errors="replace") as handle:
+        reader = csv.reader(handle)
+        try:
+            header = [cell.strip() for cell in next(reader)]
+        except StopIteration:
+            raise AuditError(f"annotation CSV is empty: {target}") from None
+        rows: list[list[str]] = []
+        for row in reader:
+            if not row or not any(cell.strip() for cell in row):
+                continue                      # blank line between records
+            rows.append(row)
+            if max_rows is not None and len(rows) >= max_rows:
+                break
+    return header, rows
+
+
+def _validate_header(target: Path, header: Sequence[str]) -> None:
+    """A header must be present, named, non-empty and unambiguous before any row is trusted."""
+    if not header or not any(header):
+        raise AuditError(f"annotation CSV has no header row: {target}")
+    blank = [index for index, name in enumerate(header) if not name.strip()]
+    if blank:
+        raise AuditError(f"annotation CSV has blank column name(s) at position(s) {blank}: {header}")
+    folded = [name.strip().lower() for name in header]
+    duplicates = sorted({name for name in folded if folded.count(name) > 1})
+    if duplicates:
+        raise AuditError(f"annotation CSV repeats column name(s) {duplicates}; the header is {header}")
 
 
 def load_annotations(
@@ -112,15 +146,17 @@ def load_annotations(
     label_column: str | None = None,
     max_rows: int | None = None,
 ) -> AnnotationTable:
-    """Read the official CSV. Columns are detected from the header, never assumed positionally."""
+    """Read the official CSV. Columns are detected from the header, never assumed positionally.
+
+    Parsing is delegated to :func:`_read_csv`; this function only decides which columns matter and
+    refuses anything it cannot name. Row contents are never echoed in an error — the file holds
+    patient-facing clinical notes, and an exception message ends up in logs and CI output.
+    """
     target = Path(path).expanduser()
     if not target.is_file():
         raise AuditError(f"annotation CSV not found: {target}")
-    text = target.read_text(encoding="utf-8-sig", errors="replace")
-    lines = [line.rstrip("\r") for line in text.splitlines() if line.strip()]
-    if not lines:
-        raise AuditError(f"annotation CSV is empty: {target}")
-    header = _split_csv_line(lines[0])
+    header, body = _read_csv(target, max_rows=max_rows)
+    _validate_header(target, header)
     folded = {name.strip().lower(): name for name in header}
 
     key = filename_column or detect_join_column(header)
@@ -142,13 +178,15 @@ def load_annotations(
     if label is not None and label not in header:
         raise AuditError(f"label column {label!r} was requested but the header is {header}")
 
-    body = lines[1:][: max_rows or None]
     rows = []
-    for line in body:
-        cells = _split_csv_line(line)
+    for number, cells in enumerate(body, start=2):        # row 1 is the header
         if len(cells) != len(header):
-            raise AuditError(f"ragged row ({len(cells)} cells vs {len(header)} columns): {line[:80]!r}")
-        rows.append(dict(zip(header, cells)))
+            raise AuditError(
+                f"ragged row at record {number}: {len(cells)} cells against {len(header)} columns. "
+                "This is a quoting defect in the file, not a parse failure to work around — "
+                "check for an unescaped quote in a free-text column."
+            )
+        rows.append({name: cell.strip() for name, cell in zip(header, cells)})
     return AnnotationTable(
         path=target,
         header=tuple(header),

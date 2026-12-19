@@ -390,3 +390,153 @@ def test_fingerprint_verifies_mapping_from_an_external_csv() -> None:
     assert report["mapping"]["status"] == "verified"
     assert report["mapping"]["overall"]["exact_matches"] == 9
     assert report["annotations"]["values"] == 9
+
+
+# --------------------------------------------------------------------------- #
+# Real-shaped annotation CSV: clinical notes with commas, quotes and newlines
+# --------------------------------------------------------------------------- #
+REAL_HEADER = ["filename", "age", "gender", "race", "ethnicity", "language",
+               "marital_status", "note", "height", "glaucoma", "use"]
+NOTE_COMMA = 'ms. PERSON is a 5\' 4" female, black, non-hispanic, english, single. No pain, no floaters.'
+NOTE_MULTILINE = "mr. PERSON\nis a 6' tall male, white.\nHe has glaucoma, and a family history."
+
+
+def _real_csv(path: Path, rows: list[list[str]], *, header: list[str] | None = None,
+              bom: bool = True) -> Path:
+    """Write a CSV the way the release is written: quoted free-text, BOM, CRLF."""
+    import csv as _csv
+
+    buffer = io.StringIO()
+    writer = _csv.writer(buffer, quoting=_csv.QUOTE_MINIMAL, lineterminator="\r\n")
+    writer.writerow(header or REAL_HEADER)
+    writer.writerows(rows)
+    payload = buffer.getvalue().encode("utf-8")
+    path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + payload)
+    return path
+
+
+def _row(name: str, *, label: str = "no", use: str = "Training", note: str = NOTE_COMMA) -> list[str]:
+    return [name, "56.56", "female", "black", "non-hispanic", "english", "single", note, "664", label, use]
+
+
+def test_quoted_commas_and_escaped_quotes_round_trip() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        table = A.load_annotations(_real_csv(Path(tmp) / "data_summary.csv", [_row("data_00001.npz")]))
+    assert table.rows[0]["note"] == NOTE_COMMA
+    assert table.rows[0]["filename"] == "data_00001.npz"
+    assert table.split_column == "use" and table.label_column == "glaucoma"
+
+
+def test_a_quoted_newline_is_part_of_the_field_not_a_new_record() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _real_csv(Path(tmp) / "data_summary.csv", [
+            _row("data_00001.npz", note=NOTE_MULTILINE),
+            _row("data_00002.npz", label="yes", use="Test", note="short note"),
+        ])
+        table = A.load_annotations(path)
+    assert len(table) == 2, f"expected 2 records, parsed {len(table)}"
+    assert table.rows[0]["note"] == NOTE_MULTILINE
+    assert table.rows[1]["filename"] == "data_00002.npz"
+    assert table.rows[1]["glaucoma"] == "yes"
+
+
+def test_bom_and_crlf_are_handled() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        table = A.load_annotations(_real_csv(Path(tmp) / "s.csv", [_row("data_00001.npz")], bom=True))
+    assert table.header[0] == "filename", "the BOM leaked into the first column name"
+    assert "\r" not in table.rows[0]["filename"]
+
+
+def test_a_genuinely_ragged_row_still_fails_and_does_not_echo_the_note() -> None:
+    """An unquoted comma in free text yields 12 cells against an 11-column header."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "data_summary.csv"
+        path.write_text(
+            ",".join(REAL_HEADER) + "\n"
+            + "data_00001.npz,56.56,female,black,non-hispanic,english,single,"
+              "ms. PERSON is 5 feet, no floaters,664,no,Training\n",
+            encoding="utf-8",
+        )
+        try:
+            A.load_annotations(path)
+        except A.AuditError as exc:
+            message = str(exc)
+            assert "ragged row" in message and "12 cells" in message
+            assert "PERSON" not in message, "the error echoed patient-facing note text"
+            return
+    raise AssertionError("an unquoted comma was silently accepted")
+
+
+def test_duplicate_filenames_still_detected_on_real_shaped_rows() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _real_csv(Path(tmp) / "s.csv", [
+            _row("data_00001.npz"),
+            _row("data_00001.npz", use="Test"),
+        ])
+        check = A.check_unique_filenames(A.load_annotations(path))
+    assert not check.ok and check.data["duplicates"] == ["data_00001.npz"]
+
+
+def test_header_validation_rejects_blank_and_duplicate_columns() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        blank = _real_csv(Path(tmp) / "a.csv", [_row("data_00001.npz")],
+                          header=["filename", "", "glaucoma", "use"])
+        try:
+            A.load_annotations(blank)
+        except A.AuditError as exc:
+            assert "blank column name" in str(exc)
+        else:
+            raise AssertionError("a blank column name was accepted")
+
+        dup = _real_csv(Path(tmp) / "b.csv", [_row("data_00001.npz")],
+                        header=["filename", "glaucoma", "glaucoma", "use"])
+        try:
+            A.load_annotations(dup)
+        except A.AuditError as exc:
+            assert "repeats column name" in str(exc)
+        else:
+            raise AssertionError("a duplicated column name was accepted")
+
+
+def test_full_audit_passes_on_a_real_shaped_csv() -> None:
+    """The whole pipeline, with the note column present exactly as the release ships it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "extracted"
+        entries = [("Training", "data_00001.npz", "no"), ("Validation", "data_00002.npz", "yes"),
+                   ("Test", "data_00003.npz", "no"), ("Test", "data_00004.npz", "yes")]
+        rows = []
+        for directory, name, label in entries:
+            _npz(root / directory / name, label=1 if label == "yes" else 0)
+            rows.append(_row(name, label=label, use=directory,
+                             note=NOTE_MULTILINE if name == "data_00003.npz" else NOTE_COMMA))
+        folder = Path(tmp) / "annotations"
+        folder.mkdir(parents=True)
+        annotations = _real_csv(folder / "data_summary.csv", rows)
+        report = A.audit(root, annotations,
+                         expected_counts={"training": 1, "validation": 1, "test": 2})
+    assert report.ok, report.failed()
+
+
+def test_preflight_counts_records_not_physical_lines() -> None:
+    from tools.preflight_dataset import read_csv_rows
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _real_csv(Path(tmp) / "s.csv", [
+            _row("data_00001.npz", note=NOTE_MULTILINE),      # spans 3 physical lines
+            _row("data_00002.npz"),
+        ])
+        assert read_csv_rows(path) == 2
+        assert path.read_text(encoding="utf-8-sig").count("\n") > 3
+
+
+def test_fingerprint_column_reader_handles_quoted_commas() -> None:
+    from tools.fingerprint_archive import read_csv_column
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _real_csv(Path(tmp) / "s.csv", [
+            _row("data_00001.npz"),
+            _row("data_00002.npz", use="Test"),
+        ])
+        header, values = read_csv_column(path, "filename")
+    assert header[0] == "filename"
+    assert values == ["data_00001.npz", "data_00002.npz"]
