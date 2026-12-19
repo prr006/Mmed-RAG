@@ -12,8 +12,9 @@ What it reproduces (from operator-verified evidence, not from inspection here)
 -----------------------------------------------------------------------------
 * 10,000 ``.npz`` files: Training 7,000 / Validation 1,000 / Test 2,000.
 * eight array members, image ``slo_fundus.npy`` of shape ``(664, 512)`` dtype ``|u1``.
-* ``age.npy`` as ``|u1`` in two records and ``|u2`` in the other 9,998 — the release's real
-  width variation, which the audit must accept and report.
+* ``age.npy`` as ``<U2`` in 9,998 records and ``<U1`` in two — the release's real width variation
+  (age is Unicode decimal text, verified on the operator's machine 2026-12-19), which the audit
+  must accept for that member only and report.
 * a ``glaucoma.npy`` 0/1 label agreeing with a ``yes``/``no`` CSV column, ~50/50 split.
 * an 11-column ``data_summary.csv`` with a free-text note column containing commas, apostrophes,
   doubled quotes, embedded newlines and non-ASCII characters; UTF-8 with BOM and CRLF endings.
@@ -96,7 +97,8 @@ def make_note(rng: random.Random, *, multiline: bool, unicode_line: bool) -> str
 def write_record(path: Path, *, label: int, age_small: bool, image_bytes: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     image = npy("|u1", IMAGE_SHAPE, bytes(image_bytes))
-    age = npy("|u1", (1,), b"\x09") if age_small else npy("<u2", (1,), struct.pack("<H", 60))
+    age = (npy("<U1", (1,), "9".encode("utf-32-le")) if age_small
+           else npy("<U2", (1,), "60".encode("utf-32-le")))
     members = {
         "slo_fundus.npy": image,
         "age.npy": age,
@@ -191,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  annotations {summary['annotations']}  ({summary['csv_bytes']} bytes)")
     print(f"  splits      {summary['splits']}")
     print(f"  notes       {summary['multiline_notes']} with embedded newlines; "
-          f"{summary['small_age_records']} single-digit U1 age records")
+          f"{summary['small_age_records']} narrow <U1 age records")
     print("  reminder    synthetic structure only — not evidence about the real archive")
     return 0
 

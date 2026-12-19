@@ -59,7 +59,7 @@ does not exist in the code, so it cannot have been taken (requirement 6, D01).
 | 4 | no duplicate filenames across splits | every basename appears once | the same name in two split directories |
 | 5 | split counts | 7,000 / 1,000 / 2,000 exactly | any drift |
 | 6 | directory vs CSV `use` | every file sits where its `use` says | displaced file, unknown `use` token, one token mapping to two splits, absent split column (D28), or nothing cross-checked |
-| 7 | NPZ structure | constant member set and count; constant image geometry; any dtype variation confined to unsigned integer widths; no duplicate members | member added/removed, image reshaped, a dtype changing between kinds, a repeated member name, an unreadable archive |
+| 7 | NPZ structure | constant member set and count; constant image geometry; dtype variation confined to the member-scoped width policy (unsigned anywhere, `<U1`/`<U2` for `age.npy` only); no duplicate members | member added/removed, image reshaped, a dtype changing between kinds, a repeated member name, an unreadable archive |
 | 8 | glaucoma label agreement | NPZ scalar == CSV token, every file | any mismatch, any unrecognised token, any ambiguous label member |
 
 Checks 3 and 4 exist because set comparisons hide things: two files with the same basename in
@@ -68,17 +68,24 @@ enters the comparison at all. Both produced a clean-looking report on a tree tha
 
 Two of these deserve a note.
 
-**Check 5 and the age width.** `U1` for two files and `U2` for 9,998 is a real property of the
-release, not corruption. The audit therefore tolerates dtype variation **only** between unsigned
-integer widths *of the same member*, and reports exactly which widths were seen for which member.
-A float, or a width change in a second member, is a failure — the tolerance is narrow and printed,
-not a blanket exemption.
-
 **Check 6 and guessing.** Several members of these NPZs are 0/1-valued (flags, ethnicity, gender),
 so "the member with values in {0,1}" is not enough to identify the label. Selection is: exactly one
 candidate → use it; otherwise exactly one candidate whose *name* matches a published label column
 (`glaucoma`, `label`, `glaucoma_label`) → use it and say so; otherwise **refuse** and demand
 `--label-member`. The audit never picks a member because it looked plausible.
+
+**Check 7 and the age width.** Age is stored as **Unicode decimal text**: `<U2` in 9,998 files and
+`<U1` in two (`Training/data_04624.npz`, `Test/data_09450.npz`), both holding valid values. This is
+a property of the release, not corruption. The tolerance is a narrow, printed policy, not an
+exemption: unsigned integer widths may vary for any member, and **`age.npy` alone** may vary between
+`<U1` and `<U2`. Every other member is strictly one dtype, a family change (`<U1` vs `|u1`, `<U2` vs
+`<i2`) is always a failure, an unobserved age width (`<U4`) is a failure, and the exact widths seen
+are printed in the report (`width-only variation: age.npy{U1,U2}`).
+
+> The first real Windows audit (2026-12-19, against commit `497274a`) is what established this. The
+> audit had assumed the age variation was unsigned integers and failed those two files with
+> `dtype varies illegally for age.npy: ['U1', 'U2']`. The code was corrected; the dataset was not
+> touched.
 
 ## 4. Reproduce (on the machine that holds the data)
 
@@ -98,7 +105,7 @@ a sampled run does not close S1.
 
 ## 5. What Arena verified (the instrument, not the data)
 
-`make m1-verify` → **250 tests, 7 gates, 0 failures**. G-DATA grew from 28 to 89 tests and now
+`make m1-verify` → **257 tests, 7 gates, 0 failures**. G-DATA grew from 28 to 96 tests and now
 covers: NPY/NPZ header decoding without NumPy, the 64-element payload refusal, duplicate rows,
 ghost rows, stray files, count drift, displaced files, unknown `use` tokens, an absent split column
 (D28), width-only dtype tolerance, illegal dtype variation, member-count drift, image geometry

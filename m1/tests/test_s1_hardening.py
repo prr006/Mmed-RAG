@@ -410,3 +410,129 @@ def test_files_left_at_the_root_are_caught_as_stray() -> None:
     stray = next(c for c in report.checks if c.name.startswith("no stray"))
     assert not stray.ok and stray.data["stray_count"] == 3
     assert report.status == "fail"
+
+
+# --------------------------------------------------------------------------- #
+# Unicode width variation — the release's real age representation
+#
+# Operator evidence, 2026-12-19: 9,998 `age.npy` members are `<U2` and two are `<U1>`
+# (Training/data_04624.npz, Test/data_09450.npz). Age is Unicode decimal text. The policy is
+# member-scoped and width-scoped: nothing else may vary, and an unobserved width fails.
+# --------------------------------------------------------------------------- #
+def _unicode_age(text: str) -> bytes:
+    width = len(text)
+    return _npy(f"<U{width}", (1,), text.encode("utf-32-le"))
+
+
+def test_unicode_width_variation_is_accepted_for_age_only() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root, csv_path = _tree_with_csv(Path(tmp) / "extracted", BASE_ROWS)
+        # three files: two wide (U2), one narrow (U1) — the release's exact shape
+        _npz(root / "Training" / "data_00001.npz",
+             {**_standard_members(0), "age.npy": _unicode_age("60")})
+        _npz(root / "Validation" / "data_00002.npz",
+             {**_standard_members(1), "age.npy": _unicode_age("61")})
+        _npz(root / "Test" / "data_00003.npz",
+             {**_standard_members(0), "age.npy": _unicode_age("9")})
+        report = _audit(root, csv_path)
+    check = next(c for c in report.checks if c.name == "NPZ structure")
+    assert check.ok, check.summary
+    assert check.data["width_only_variation"] == {"age.npy": ["U1", "U2"]}
+    assert report.status == "pass"
+
+
+def test_unicode_width_variation_in_another_member_is_refused() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root, csv_path = _tree_with_csv(Path(tmp) / "extracted", BASE_ROWS)
+        _npz(root / "Training" / "data_00001.npz",
+             {**_standard_members(0), "race.npy": _npy("<U2", (1,), "ab".encode("utf-32-le"))})
+        _npz(root / "Test" / "data_00003.npz",
+             {**_standard_members(0), "race.npy": _npy("<U1", (1,), "a".encode("utf-32-le"))})
+        report = _audit(root, csv_path)
+    check = next(c for c in report.checks if c.name == "NPZ structure")
+    assert not check.ok
+    assert "dtype varies illegally for race.npy" in check.summary
+
+
+def test_an_unobserved_unicode_width_for_age_is_refused() -> None:
+    """U1/U2 are verified. U4 is not, and must not be absorbed by a family-wide rule."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, csv_path = _tree_with_csv(Path(tmp) / "extracted", BASE_ROWS)
+        _npz(root / "Training" / "data_00001.npz",
+             {**_standard_members(0), "age.npy": _unicode_age("60")})
+        _npz(root / "Test" / "data_00003.npz",
+             {**_standard_members(0), "age.npy": _npy("<U4", (1,), "0060".encode("utf-32-le"))})
+        report = _audit(root, csv_path)
+    check = next(c for c in report.checks if c.name == "NPZ structure")
+    assert not check.ok and "age.npy" in check.summary
+
+
+def test_mixing_unicode_and_integer_age_is_not_width_variation() -> None:
+    """U1 vs u1 is a representation change, not a width change."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, csv_path = _tree_with_csv(Path(tmp) / "extracted", BASE_ROWS)
+        _npz(root / "Training" / "data_00001.npz",
+             {**_standard_members(0), "age.npy": _unicode_age("9")})
+        _npz(root / "Test" / "data_00003.npz",
+             {**_standard_members(0), "age.npy": _npy("|u1", (1,), b"\x09")})
+        report = _audit(root, csv_path)
+    check = next(c for c in report.checks if c.name == "NPZ structure")
+    assert not check.ok
+    assert "families" in check.summary
+
+
+def test_unsigned_width_variation_still_works_anywhere() -> None:
+    """The pre-existing rule is unchanged: unsigned widths may vary for any member."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, csv_path = _tree_with_csv(Path(tmp) / "extracted", BASE_ROWS)
+        _npz(root / "Training" / "data_00001.npz",
+             {**_standard_members(0), "race.npy": _npy("<u2", (1,), b"\x01\x00")})
+        _npz(root / "Test" / "data_00003.npz",
+             {**_standard_members(0), "race.npy": _npy("|u1", (1,), b"\x01")})
+        report = _audit(root, csv_path)
+    check = next(c for c in report.checks if c.name == "NPZ structure")
+    assert check.ok, check.summary
+    assert check.data["width_only_variation"] == {"race.npy": ["u1", "u2"]}
+
+
+def test_the_width_policy_decision_table() -> None:
+    """The rule itself, at the policy layer — no filesystem involved."""
+    from m1.data.audit import width_only_variation as allowed
+
+    assert allowed("age.npy", {"U1", "U2"}) is True
+    assert allowed("age.npy", {"U1", "U4"}) is False          # width never observed
+    assert allowed("age.npy", {"U1", "u1"}) is False          # family change
+    assert allowed("age.npy", {"U2", "U2"}) is False          # duplicates, nothing varies
+    assert allowed("race.npy", {"U1", "U2"}) is False         # not an age member
+    assert allowed("glaucoma.npy", {"u1", "u2"}) is True      # unsigned rule, any member
+    assert allowed("glaucoma.npy", {"u1", "i1"}) is False     # signed vs unsigned
+    assert allowed("glaucoma.npy", {"u2", "i2"}) is False     # equal width, different family
+    assert allowed("age.npy", {"structured"}) is False        # no comparable width
+
+
+def test_cli_end_to_end_with_the_release_age_representation() -> None:
+    """The operator's exact next run, in miniature: 8 members, Unicode age U2 + U1, exit 0.
+
+    This is the end-to-end shape of the Windows audit that found the defect, so a regression
+    reopens here rather than on the operator's machine.
+    """
+    import tools.audit_dataset as CLI
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, csv_path = _tree_with_csv(Path(tmp) / "extracted", BASE_ROWS)
+        _npz(root / "Training" / "data_00001.npz",
+             {**_standard_members(0), "age.npy": _unicode_age("56")})
+        _npz(root / "Validation" / "data_00002.npz",
+             {**_standard_members(1), "age.npy": _unicode_age("57")})
+        _npz(root / "Test" / "data_00003.npz",
+             {**_standard_members(0), "age.npy": _unicode_age("9")})
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = CLI.main(["--dataset-root", str(root), "--annotations", str(csv_path),
+                             "--image-shape", "16x16", "--members", "8",
+                             "--expect-counts", "training=1,validation=1,test=1"])
+    text = out.getvalue()
+    assert code == 0, text + err.getvalue()
+    assert text.count("[PASS]") == 8
+    assert "width-only variation: age.npy{U1,U2}" in text
+    assert "STATUS          PASS" in text

@@ -29,7 +29,7 @@ Eight checks, all read-only, all reported in one pass:
 | 4 | no duplicate filenames across splits | the same basename appears in two split directories |
 | 5 | split counts | counts differ from the published 7,000 / 1,000 / 2,000 (or a `--expect-counts` value) |
 | 6 | directory vs CSV use | a file sits in a different split than its `use` column says, a `use` token is unknown or maps to two splits, or nothing was cross-checked |
-| 7 | NPZ structure | member set/count drift, image geometry or dtype drift, illegal dtype variation, duplicate members, unreadable archive |
+| 7 | NPZ structure | member set/count drift, image geometry or dtype drift, dtype variation outside the member-scoped width policy, duplicate members, unreadable archive |
 | 8 | glaucoma label agreement | the NPZ label disagrees with the CSV, a label token is unknown, or a label member cannot be chosen uniquely |
 
 Checks 3 and 4 are new. Four existing checks were made non-vacuous (6 requires having
@@ -87,6 +87,7 @@ Legend: **FIXED** = confirmed defect, repaired and covered by a test ·
 | Payload offset (64-byte alignment) | **FIXED** (earlier `08e3d4c`) | aligned offset with unaligned fallback; asserted by `test_npy_headers_and_small_values_are_decoded` |
 | Structured (record) dtypes | **FIXED** (this pass) | reported as `kind="structured"`, never decoded as a number; `kind_width` returns 0 for non-numeric kinds instead of raising |
 | Unicode (`<U5`) and byte-string (`S5`) members | **FIXED** (this pass) | reported structurally, refused for value reads with a named reason — never coerced to a label |
+| **Unicode `<U1`/`<U2` age width variation** | **FIXED** (after the real run, §4a) | `kind_family` + member-scoped `WIDTH_VARIABLE_MEMBERS`: `age.npy` only, widths {1,2}; six regression tests (§4b) |
 | float16 / float64 members | **FIXED** (this pass) | `f2` added to the struct code map; a float-encoded 0.0/1.0 label is accepted as a candidate (`test_a_float_encoded_label_is_accepted_as_a_candidate`) |
 | Scalar members (shape `()`) | **FIXED** (this pass) | `size == 1`, decodable (`test_float16_float64_and_scalars_decode`) |
 | Fortran order | **SUPPORTED** | parsed and reported; irrelevant for the 1-element members an audit reads |
@@ -144,9 +145,12 @@ Legend: **FIXED** = confirmed defect, repaired and covered by a test ·
 
 ## 4. Proof: 10,000-record synthetic tree
 
+Current suite: **257 tests, 7 gates, 0 failures** (`make m1-verify`), G-DATA 96.
+
 `tools/synthetic_dataset.py` builds a tree with the structural characteristics the operator
 verified on the release — 7,000/1,000/2,000, eight members, `(664, 512)` `|u1` image, age as
-`|u2` in 9,998 records and `|u1` in two, a 0/1 `glaucoma.npy` agreeing with a `yes`/`no` column,
+`<U2` in 9,998 records and `<U1` in two (Unicode decimal text), a 0/1 `glaucoma.npy` agreeing with a
+`yes`/`no` column,
 and an 11-column CSV with free-text notes containing commas, quotes, embedded newlines and
 non-ASCII text, UTF-8 with BOM and CRLF. Image *pixels* are present for a 50-file sample and empty
 for the rest, so the fixture is 34 MB rather than 3.4 GB; the audit reads headers and small
@@ -161,7 +165,7 @@ synthetic fixture: 10000 records in 2.9s
   tree        /tmp/synth10k/extracted  (33.7 MB)
   annotations /tmp/synth10k/annotations/data_summary.csv  (1247269 bytes)
   splits      {'Training': 7000, 'Validation': 1000, 'Test': 2000}
-  notes       103 with embedded newlines; 2 single-digit U1 age records
+  notes       103 with embedded newlines; 2 narrow <U1 age records
 
 $ python3 tools/audit_dataset.py --dataset-root /tmp/synth10k/extracted \
     --annotations /tmp/synth10k/annotations/data_summary.csv \
@@ -180,7 +184,7 @@ $ python3 tools/audit_dataset.py --dataset-root /tmp/synth10k/extracted \
   [PASS] directory vs CSV use
          use values Test->test, Training->training, Validation->validation; 10000 files cross-checked, 0 displaced
   [PASS] NPZ structure
-         10000 files, 8 members, image 664/512:u1; width-only variation: age.npy{u1,u2}
+         10000 files, 8 members, image 664/512:u1; width-only variation: age.npy{U1,U2}
   [PASS] glaucoma label agreement
          member 'glaucoma.npy': 10000 files compared, 0 mismatch(es); CSV positives 5000, negatives 5000
 
@@ -202,10 +206,66 @@ Adversarial runs on the same 10k tree (each injected fault applied in place, the
 
 ---
 
+## 4a. Correction from the real Windows audit (this supersedes one assumption above)
+
+The rehearsal proved what I *believed* the data looked like. The real audit then proved what it
+actually is — which is the whole reason a rehearsal is not a verification.
+
+The first full run against all 10,000 files (Windows, commit `497274a`) passed seven checks and
+failed check 7 with:
+
+```
+dtype varies illegally for age.npy: ['U1', 'U2']
+```
+
+**The audit was wrong, not the data.** I had recorded the age variation as *unsigned integers*
+(`|u1`/`<u2`). It is **Unicode decimal text**: `<U2` in 9,998 arrays, `<U1` in two
+(`Training/data_04624.npz`, `Test/data_09450.npz`), both valid. Three separate defects hid behind
+one message:
+
+1. `WIDTH_VARIABLE_KINDS` listed only lowercase unsigned kinds, so `U1`/`U2` could never qualify.
+2. `kind_width()` returned 0 for anything non-numeric, so even listing the kinds would not have
+   produced a comparable width — and `0` compares equal to itself, which would have made two
+   *different* widths look identical had it been used naively.
+3. The rule itself was member-blind: it asked "is this kind allowed?" when the honest question is
+   "is this kind allowed *for this member*, at *these* widths?".
+
+The fix keeps the narrowness the first audit was missing:
+
+* `kind_family()` separates representation from width. `<U2` (text) and `<u2` (16-bit integer) are
+  different families; mixing them is never a "width variation".
+* `kind_width()` now returns real widths for Unicode (`U2` → 2 characters) and byte strings, and
+  returns `0` for "not comparable", which the policy treats as a refusal rather than a value.
+* `WIDTH_VARIABLE_MEMBERS` pins the exception to **`age.npy`**, family `unicode`, widths
+  **{1, 2}** — only the widths actually observed. `<U4>` fails and needs justification.
+* Unsigned-integer width variation keeps working for every member, exactly as before.
+* The old global `WIDTH_VARIABLE_KINDS` check is now one branch of the policy, not the whole of it.
+
+Six regression tests cover it (§4b). The dataset, the annotations and the escalation record were
+not touched — the audit is read-only, and the failing run proved it.
+
+## 4b. Tests added for the correction
+
+| Test | Proves |
+|---|---|
+| `test_unicode_width_variation_is_accepted_for_age_only` | `<U1`/`<U2` age passes, is reported as `{"age.npy": ["U1", "U2"]}`, status PASS |
+| `test_unicode_width_variation_in_another_member_is_refused` | the same variation in `race.npy` still fails |
+| `test_an_unobserved_unicode_width_for_age_is_refused` | `<U4` age is rejected — the rule is not family-wide |
+| `test_mixing_unicode_and_integer_age_is_not_width_variation` | `<U1` vs `|u1` is a family change and fails, with the families named |
+| `test_unsigned_width_variation_still_works_anywhere` | the pre-existing unsigned rule is unchanged |
+| `test_cli_end_to_end_with_the_release_age_representation` | the full CLI on an 8-member tree with `<U2`/`<U1` age: exit 0, eight `[PASS]` lines, widths printed |
+| `test_the_width_policy_decision_table` | the policy itself, without a filesystem: nine cases including equal-width different-family (`u2`/`i2`) |
+
+The 10k rehearsal now writes Unicode age exactly as the release does, and reports
+`width-only variation: age.npy{U1,U2}` with `STATUS PASS` — 5.6 s, 37 MB, byte-identical across
+runs, tree hashes unchanged.
+
 ## 5. What is still not covered
 
-1. **The real archive has not been audited by this code.** Everything above is synthetic or
-   operator-reported. The corrected instrument is ready; the run is not done.
+1. **The real archive has been audited once, and that run failed.** Seven of eight checks passed;
+   check 7 failed on the Unicode age assumption (§4a). That is the expected shape of a first real
+   run, and it is why the correction exists. It has **not** yet been re-run, so S1 is still not
+   complete — one more Windows run, all eight checks, is the only thing that closes it.
 2. **No CRC verification inside the audit.** It lives in `tools/fingerprint_archive.py`, which the
    operator already ran across all 10,000 members. Re-running CRC on every audit would double the
    wall time for a property that does not change once the archive is verified.
@@ -215,7 +275,9 @@ Adversarial runs on the same 10k tree (each injected fault applied in place, the
 5. **Case-only filename differences are a failure, not an auto-match.** If the real release
    disagrees with its own CSV only by case, the fix belongs in the CSV or the tree, not in the
    audit.
-6. **Windows/Python 3.10 has not run this pass.** The Debian 3.11 result is 250/250; the operator's
-   machine last reported 189/189 before these 61 tests existed.
+6. **Windows/Python 3.10 has not run this suite.** The Debian 3.11 result is 257/257; the operator's
+   machine last reported 189/189 before these 68 tests existed, and the real audit itself ran on
+   Windows with the audit tool (not the test suite).
 
-Next action is the real-data audit on Windows, once, with this code — not another exploratory run.
+Next action is the real-data audit on Windows again, once, with this code — and if all eight checks
+pass, S1 is complete. Not before.

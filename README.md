@@ -11,7 +11,7 @@ the protocol, decision record and negative findings that explain what is not.
 
 | | |
 |---|---|
-| Verification | **250 tests · 7 gates · 0 failures** (`python tools/m1_verify.py`) |
+| Verification | **257 tests · 7 gates · 0 failures** (`python tools/m1_verify.py`) |
 | Dependencies | **none** — stdlib only, by decision (D29); no NumPy, pandas, pytest, FAISS or PyTorch |
 | Dataset | **not included** — FairVLMed, CC BY-NC-ND 4.0; acquired and audited on the operator's machine |
 | GPU | none required for the current tree; see [Hardware](#hardware-rtx-2050-4-gb) |
@@ -20,7 +20,7 @@ the protocol, decision record and negative findings that explain what is not.
 ## Quick start
 
 ```bash
-python3 tools/m1_verify.py          # 250 tests, 7 gates; exit 0 required
+python3 tools/m1_verify.py          # 257 tests, 7 gates; exit 0 required
 python3 tools/benchmark_index.py    # full-size synthetic index benchmark (~17 s)
 python3 tools/preflight_dataset.py  # S1 read-only preflight (--zip / --dataset-root / --annotations)
 python3 tools/audit_dataset.py     # S1 dataset audit: CSV vs tree, NPZ structure, labels
@@ -154,7 +154,7 @@ docs/        feasibility report · M1 retrieval spec · decision record (D01–D
              S1_DATASET_RESOLUTION.md — the acquisition/audit resolution (D28 supersession)
              S1_HARDENING.md — 19-area defect register with dispositions, and the 10k rehearsal
 m1/          config.py (every scientific constant) · data/ · eval/ · retrieval/ · experiment/
-m1/tests/    12 gate modules + 2 fixture modules → 250 tests across 7 gates
+m1/tests/    12 gate modules + 2 fixture modules → 257 tests across 7 gates
 tools/       m1_verify (stdlib gate harness) · benchmark_index · preflight_dataset
              fingerprint_archive · audit_dataset · synthetic_dataset · m1_vendor.sh
 vendor/PIN   upstream commit 45ceed33eef4c443e5af3313da391f5edf6c16db
@@ -169,7 +169,7 @@ then `docs/M1_DECISION_RECORD.md` (every choice, with its rationale and status),
 
 | Gate | Tests | Covers |
 |---|---|---|
-| G-DATA | 89 | split/join resolution, archive fingerprinting, dataset audit (8 checks), NPY v1/v2/v3, CSV parsing, adversarial archives, D28 escalation |
+| G-DATA | 96 | split/join resolution, archive fingerprinting, dataset audit (8 checks), NPY v1/v2/v3, member-scoped dtype-width policy, CSV parsing, adversarial archives, D28 escalation |
 | G-SPLIT | 32 | canonical records, five-fold partitioning, leakage guards |
 | G-TRAIN | 27 | run manifest, experiment state machine |
 | G-METRICS | 12 | Recall@K, MRR, kNN-AUROC, balanced accuracy, macro-F1, baselines |
@@ -184,8 +184,8 @@ every scientific constant and may only be appended to: a diff there **is** a pro
 
 | Verified on | Result |
 |---|---|
-| Debian 12, Python 3.11.2, 2 vCPU, no packages | 250/250 (2026-12-19, S1 hardening pass) |
-| Windows, Python 3.10.0 | 189/189 last operator run, before the S1 audit and hardening (+61 tests since; **re-run required** to confirm 250) |
+| Debian 12, Python 3.11.2, 2 vCPU, no packages | 257/257 (2026-12-19, S1 hardening pass) |
+| Windows, Python 3.10.0 | 189/189 last full run, before the S1 audit and hardening (+68 tests since; **re-run required** to confirm 257) |
 
 `pyproject.toml` still declares `requires-python = ">=3.11"`, which the 3.10.0 run contradicts. No
 3.11-only syntax is used (scanned for `tomllib`, `Self`, `ExceptionGroup`, `TaskGroup`,

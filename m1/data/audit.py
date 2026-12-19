@@ -36,6 +36,7 @@ from m1.data.npz import (
     WIDTH_VARIABLE_KINDS,
     NpzError,
     NpzFile,
+    kind_family,
     kind_width,
     read_npz,
     read_small_array,
@@ -62,6 +63,20 @@ LABEL_TOKENS: Mapping[str, int] = {
 
 #: Column names accepted for the label, matched case-folded and exactly.
 LABEL_COLUMN_CANDIDATES: tuple[str, ...] = ("glaucoma", "label", "glaucoma_label")
+
+#: Members whose dtype may vary by width *within a family other than unsigned integers*.
+#:
+#: Independently verified on the release (operator, 2026-12-19): 9,998 ``age.npy`` members are
+#: ``<U2`` and two are ``<U1`` — age is Unicode decimal text, not an integer array. The two files
+#: are ``Training/data_04624.npz`` and ``Test/data_09450.npz``; both hold valid values, so this is
+#: a property of the release, not corruption.
+#:
+#: Only the widths actually observed are listed. A new width (``U4``) fails and has to be
+#: justified, so this rule cannot quietly absorb a genuinely different encoding later.
+#: Nothing else in the release varies: every other member is strictly one dtype.
+WIDTH_VARIABLE_MEMBERS: Mapping[str, Mapping[str, frozenset[int]]] = {
+    "age.npy": {"unicode": frozenset({1, 2})},
+}
 
 
 class AuditError(M1Error):
@@ -384,6 +399,33 @@ def check_directory_use(table: AnnotationTable, tree: Mapping[str, Sequence[str]
     )
 
 
+def width_only_variation(member: str, kinds: Iterable[str]) -> bool:
+    """True when these kinds differ only in *width*, within policy, for this member.
+
+    Three distinct questions, deliberately kept apart:
+
+    1. **Same family?** ``U2`` and ``u2`` are Unicode text and a 16-bit integer. Mixing them is a
+       representation change, never a width change — such a file is corrupt or was re-encoded.
+    2. **Widths actually differ?** Two kinds of equal width (``u2``/``i2``) are not a width story.
+    3. **Is this member allowed to vary at all?** Unsigned integers may vary by width for any
+       member (the long-standing rule). Anything else needs an entry in
+       :data:`WIDTH_VARIABLE_MEMBERS` naming the family *and* the widths observed on the release.
+    """
+    kinds = set(kinds)
+    if len(kinds) < 2:
+        return False                      # nothing varies
+    families = {kind_family(kind) for kind in kinds}
+    if len(families) != 1:
+        return False
+    family = families.pop()
+    widths = {kind_width(kind) for kind in kinds}
+    if 0 in widths or len(widths) != len(kinds):
+        return False
+    if family == "unsigned":
+        return kinds <= WIDTH_VARIABLE_KINDS
+    return widths <= WIDTH_VARIABLE_MEMBERS.get(member, {}).get(family, frozenset())
+
+
 def check_structure(
     paths: Sequence[Path],
     *,
@@ -463,10 +505,14 @@ def check_structure(
     for name, kinds in other_kinds.items():
         if len(kinds) == 1:
             continue
-        if kinds <= WIDTH_VARIABLE_KINDS and len({kind_width(k) for k in kinds}) == len(kinds):
+        if width_only_variation(name, kinds):
             width_variable[name] = sorted(kinds, key=kind_width)
         else:
-            problems.append(f"dtype varies illegally for {name}: {sorted(kinds)}")
+            families = sorted({kind_family(k) for k in kinds})
+            problems.append(
+                f"dtype varies illegally for {name}: {sorted(kinds)}"
+                + (f" (families {families})" if len(families) > 1 else "")
+            )
 
     counts_ok = not problems
     detail = f"{len(selected)} files, {expected_members} members, image {next(iter(image_labels), '?')}"

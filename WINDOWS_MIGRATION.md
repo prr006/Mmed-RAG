@@ -82,10 +82,10 @@ python tools\m1_verify.py
 Expected final line:
 
 ```
-GATE RESULT: PASS — 250 tests, 7 gates, 0 failures
+GATE RESULT: PASS — 257 tests, 7 gates, 0 failures
 ```
 
-Per-gate counts: G-DATA 89 · G-SPLIT 32 · G-TRAIN 27 · G-METRICS 12 · G-INDEX 34 · G-ADAPT 16 ·
+Per-gate counts: G-DATA 96 · G-SPLIT 32 · G-TRAIN 27 · G-METRICS 12 · G-INDEX 34 · G-ADAPT 16 ·
 G-FREEZE 40. A failure here means the tree is incomplete or was edited — compare against a fresh
 clone before changing anything.
 
@@ -168,6 +168,7 @@ Never `git add` anything under `D:\data\`; `.gitignore` blocks `artifacts/`, `da
 | Audit: `no stray NPZ outside the split directories` | files sit in the root or an `Extra/` folder instead of `Training`/`Validation`/`Test` | move them, or point `--dataset-root` at the folder that *contains* the three split dirs |
 | Audit: `NPZ structure … unreadable file(s)` | one archive is truncated/corrupt | re-extract that file; it is named, and the rest of the tree is still audited |
 | Audit: `NPY format version 3` error | build predates 2026-12-19 | this build reads v1/v2/v3; update the branch |
+| Audit: `dtype varies illegally for age.npy: ['U1', 'U2']` | build predates 2026-12-19 (Unicode age) | update the branch — `<U1`/`<U2` is accepted for `age.npy` only; any other member still fails |
 | Audit: `differ only by case` | CSV and disk disagree on capitalisation | fix the CSV or rename the files; the audit will not infer a case-insensitive match |
 | `UnicodeEncodeError: 'charmap' codec can't encode character '\u2014'` | legacy console code page | `set PYTHONUTF8=1` (§3) |
 | Runner exits 1 with no gate table | same as above — the error is swallowed by the shell | re-run with `PYTHONUTF8=1` and look at the traceback |

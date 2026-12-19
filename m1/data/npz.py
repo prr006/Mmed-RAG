@@ -35,7 +35,7 @@ import struct
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Iterator, Mapping, Sequence
 
 from m1.data.schema import M1Error
 
@@ -72,11 +72,22 @@ _STRUCT_CODES: dict[str, str] = {
 #: member may come from: a label is a number in this release.
 NUMERIC_KINDS: frozenset[str] = frozenset(_STRUCT_CODES)
 
-#: dtypes that may legitimately differ between files for the *same* member: unsigned integer
-#: widths. Age is stored as U1 in two files and U2 in the other 9,998 — a real property of the
-#: release, not corruption. A change of *signedness*, a float, or any other member changing is a
-#: defect and is reported as one.
+#: Unsigned integer kinds. Their *width* may legitimately differ between files for the same
+#: member. Whether that is allowed for a particular member is a dataset-policy question and lives
+#: in :mod:`m1.data.audit`; this set only describes the format.
 WIDTH_VARIABLE_KINDS: frozenset[str] = frozenset({"u1", "u2", "u4", "u8"})
+
+#: Leading character of a numpy typestr -> the family it belongs to. Two kinds in different
+#: families are different representations, not different widths, and must never be conflated:
+#: ``<U2`` (Unicode text) and ``<u2`` (a 16-bit integer) are not the same array.
+_KIND_FAMILIES: Mapping[str, str] = {
+    "u": "unsigned",
+    "i": "integer",
+    "f": "float",
+    "U": "unicode",
+    "S": "bytes",
+    "b": "bool",
+}
 
 
 class NpzError(M1Error):
@@ -312,11 +323,27 @@ def iter_npz(paths: Sequence[Path]) -> Iterator[NpzFile]:
         yield read_npz(path)
 
 
+def kind_family(kind: str) -> str:
+    """The representation family of a dtype kind: ``unsigned``, ``unicode``, ``structured``...
+
+    ``U2`` is Unicode text and ``u2`` is a 16-bit integer. They are not interchangeable, and a
+    member that changed from one to the other has not changed width — it has changed type.
+    """
+    if kind == "structured":
+        return "structured"
+    if not kind:
+        return "unknown"
+    return _KIND_FAMILIES.get(kind[:1], kind)
+
+
 def kind_width(kind: str) -> int:
-    """Numeric width of a dtype kind, or ``0`` for kinds that have none (structured/text)."""
-    if kind not in NUMERIC_KINDS:
+    """Width of a dtype kind in elements/characters, or ``0`` when it has no comparable width.
+
+    Numeric widths are bit counts (``u2`` -> 2); Unicode and byte-string widths are character
+    counts (``U2`` -> 2, i.e. two UTF-32 code points). Structured and unknown kinds have no single
+    width and return ``0``, which the caller must treat as "not comparable" rather than "zero".
+    """
+    if kind == "structured":
         return 0
-    try:
-        return int(kind[1:])
-    except (TypeError, ValueError):                    # pragma: no cover - defensive
-        return 0
+    digits = kind[1:]
+    return int(digits) if digits.isdigit() else 0
