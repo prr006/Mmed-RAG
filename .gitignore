@@ -1,0 +1,16 @@
+# M1 — runtime artefacts are never committed (spec D22, K02).
+# The upstream pin lives in vendor/PIN; its checkout goes to vendor/upstream/.
+vendor/upstream/
+/data/
+artifacts/
+runs/
+*.npy
+*.npz
+!docs/**
+
+# Python bytecode (harness output)
+__pycache__/
+*.pyc
+audit/
+dist/
+migration/

@@ -1,0 +1,18 @@
+[project]
+name = "mmed-rag-m1"
+version = "0.1.0"
+description = "M1 retrieval subsystem for the MMed-RAG reproduction (stdlib reference implementation)"
+requires-python = ">=3.11"
+# Intentionally empty: S0-S7 must run on a bare interpreter (D29, K03).
+dependencies = []
+
+[project.optional-dependencies]
+# Declared only. Installing these is out of scope for this phase and is NOT
+# required for any gate currently green.
+s1 = ["pillow>=10"]
+s3 = ["torch>=2.2", "numpy>=1.26", "open-clip-torch>=2.24"]
+s5 = ["faiss-cpu>=1.8", "numpy>=1.26"]
+dev = ["pytest>=8"]
+
+[tool.setuptools]
+packages = ["m1", "m1.data", "m1.retrieval", "m1.eval", "m1.tests", "tools"]
