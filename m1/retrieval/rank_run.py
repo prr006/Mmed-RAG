@@ -165,6 +165,18 @@ class ShardMeta:
         )
 
 
+def _write_lf_bytes(path: Path, text: str) -> bytes:
+    """Write UTF-8 with LF endings on every platform, and return the bytes written.
+
+    A content digest must be a property of the exact file bytes, so the write cannot
+    depend on the platform's newline translation: Windows text mode turns "\n" into
+    "\r\n", which would make the recorded digest disagree with the file it describes.
+    """
+    data = text.encode("utf-8")
+    path.write_bytes(data)
+    return data
+
+
 def _shard_paths(directory: Path, index: int) -> tuple[Path, Path]:
     shards = directory / SHARD_DIR
     return (shards / f"shard-{index:05d}.jsonl", shards / f"shard-{index:05d}.meta.json")
@@ -312,17 +324,17 @@ class ChunkedRankRunner:
         body = "\n".join(lines) + "\n"
         content_path, meta_path = _shard_paths(self.directory, index)
         content_path.parent.mkdir(parents=True, exist_ok=True)
-        content_path.write_text(body, encoding="utf-8")
+        body_bytes = _write_lf_bytes(content_path, body)
         meta = ShardMeta(
             index=index,
             query_start=start,
             query_stop=stop,
             rows=len(lines),
-            content_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            content_sha256=hashlib.sha256(body_bytes).hexdigest(),
             boundary_ties=ties,
             plan_digest=self.plan.digest,
         )
-        meta_path.write_text(json.dumps(meta.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _write_lf_bytes(meta_path, json.dumps(meta.to_dict(), indent=2, sort_keys=True) + "\n")
         return meta
 
     # --------------------------------------------------------------- finalise
@@ -338,13 +350,13 @@ class ChunkedRankRunner:
             )
 
         self.directory.mkdir(parents=True, exist_ok=True)
-        body_parts: list[str] = []
+        body_parts: list[bytes] = []
         for meta in metas:
             content_path, _ = _shard_paths(self.directory, meta.index)
-            body_parts.append(content_path.read_text(encoding="utf-8"))
-        body = "".join(body_parts)
+            body_parts.append(content_path.read_bytes())
+        body_bytes = b"".join(body_parts)
         target = self.directory / RANKINGS_JSONL
-        target.write_text(body, encoding="utf-8")
+        target.write_bytes(body_bytes)
 
         payload = {
             "schema": "m1.s4.rankings/1",
@@ -355,11 +367,11 @@ class ChunkedRankRunner:
             "corpus": len(self.plan.corpus_ids),
             "boundary_ties": sum(m.boundary_ties for m in metas),
             "shards": [m.to_dict() for m in metas],
-            "content_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-            "bytes": len(body.encode("utf-8")),
+            "content_sha256": hashlib.sha256(body_bytes).hexdigest(),
+            "bytes": len(body_bytes),
         }
-        (self.directory / RANKINGS_META).write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        _write_lf_bytes(
+            self.directory / RANKINGS_META, json.dumps(payload, indent=2, sort_keys=True) + "\n"
         )
         return payload
 

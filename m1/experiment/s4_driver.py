@@ -308,9 +308,9 @@ def write_summary(
     """Write ``summary.json`` and return ``(path, digest)``."""
     target = Path(directory) / name
     target.parent.mkdir(parents=True, exist_ok=True)
-    body = json.dumps(summary, indent=2, sort_keys=True) + "\n"
-    target.write_text(body, encoding="utf-8")
-    return target, hashlib.sha256(body.encode("utf-8")).hexdigest()
+    body = (json.dumps(summary, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    target.write_bytes(body)
+    return target, hashlib.sha256(body).hexdigest()
 
 
 def config_digest() -> str:
