@@ -125,16 +125,84 @@ def test_p2_fractions_use_corpus_labels_only() -> None:
         raise AssertionError("a short neighbour list produced a fraction")
 
 
-def test_rank_of_and_missing_ranking() -> None:
-    """A paired report absent from the stored ranking is an error, not a zero rank."""
+def test_rank_of_and_absent_paired_report_is_a_miss() -> None:
+    """A paired report absent from the stored ranking scores as a miss, not an error.
+
+    k_store=15 legitimately cuts the paired report out of the window; that query
+    must stay in the denominator with all four endpoints at 0.0 and land in the
+    beyond10 bucket. rank_of itself still reports absence as None.
+    """
     assert rm.rank_of([4, 5, 6], 5) == 2
     assert rm.rank_of([4, 5, 6], 9) is None
+
+    rankings = {"q1": [1, 2], "q2": [3, 4]}
+    pairs = [Pair(query="q1", document="7"), Pair(query="q2", document="3")]
+    out = rm.p1_endpoints(rankings, pairs)
+    # q1 misses: all four endpoints 0 for that query
+    assert out["n_queries"] == 2, "the missing query must stay in the denominator"
+    assert out["endpoints"]["recall@1"] == 0.5
+    assert out["endpoints"]["recall@5"] == 0.5
+    assert out["endpoints"]["recall@10"] == 0.5
+    assert abs(out["endpoints"]["mrr@10"] - 0.5) < 1e-12
+    assert out["rank_distribution"]["beyond10"] == 1
+
+
+def test_endpoint_values_at_ranks_1_5_10_15_and_absent() -> None:
+    """The five P1 rank cases, hand-computed (D18: R@1/5/10, MRR@10)."""
+    # a 15-deep stored ranking; one query per case
+    base = list(range(1, 16))
+    rankings = {f"q{r}": list(base) for r in (1, 5, 10, 15)}
+    rankings["qabsent"] = list(base)
+    pairs = [
+        Pair(query="q1", document="1"),          # rank 1
+        Pair(query="q5", document="5"),          # rank 5
+        Pair(query="q10", document="10"),        # rank 10
+        Pair(query="q15", document="15"),        # rank 15 — outside MRR@10
+        Pair(query="qabsent", document="999"),   # absent from the stored top-15
+    ]
+    out = rm.p1_endpoints(rankings, pairs)
+    e = out["endpoints"]
+    assert out["n_queries"] == 5, "every query stays in the denominator"
+    # rank 1 → (1,1,1,1); rank 5 → (0,1,1,1/5); rank 10 → (0,0,1,1/10);
+    # rank 15 → (0,0,0,0); absent → (0,0,0,0)
+    assert e == {
+        "recall@1": (1 + 0 + 0 + 0 + 0) / 5,
+        "recall@5": (1 + 1 + 0 + 0 + 0) / 5,
+        "recall@10": (1 + 1 + 1 + 0 + 0) / 5,
+        "mrr@10": (1 + 1 / 5 + 1 / 10 + 0 + 0) / 5,
+    }
+    dist = out["rank_distribution"]
+    assert dist["rank1"] == 1
+    assert dist["rank2_5"] == 1
+    assert dist["rank6_10"] == 1
+    assert dist["beyond10"] == 2, "rank 15 and the absent report both count as beyond10"
+
+    # each case in isolation, to pin the exact required values
+    for document, expected in (
+        ("1", dict(r1=1.0, r5=1.0, r10=1.0, mrr=1.0)),
+        ("5", dict(r1=0.0, r5=1.0, r10=1.0, mrr=1 / 5)),
+        ("10", dict(r1=0.0, r5=0.0, r10=1.0, mrr=1 / 10)),
+        ("15", dict(r1=0.0, r5=0.0, r10=0.0, mrr=0.0)),
+        ("999", dict(r1=0.0, r5=0.0, r10=0.0, mrr=0.0)),
+    ):
+        single = rm.p1_endpoints({"q": list(range(1, 16))}, [Pair(query="q", document=document)])
+        got = single["endpoints"]
+        assert got["recall@1"] == expected["r1"], document
+        assert got["recall@5"] == expected["r5"], document
+        assert got["recall@10"] == expected["r10"], document
+        assert abs(got["mrr@10"] - expected["mrr"]) < 1e-12, document
+
+
+def test_duplicate_pair_is_refused() -> None:
+    """One query, one pair: a second pair for the same query is a hard error."""
+    rankings = {"q1": [1, 2]}
+    pairs = [Pair(query="q1", document="1"), Pair(query="q1", document="2")]
     try:
-        rm.p1_endpoints({"q1": [1, 2]}, [Pair(query="q1", document="7")])
+        rm.p1_endpoints(rankings, pairs)
     except rm.MetricsError as exc:
-        assert "absent from the stored ranking" in str(exc)
+        assert "more than one pair" in str(exc)
     else:
-        raise AssertionError("a missing paired report scored as a miss instead of an error")
+        raise AssertionError("a duplicated query pair scored without complaint")
 
 
 def test_diagnostics_cover_every_configured_depth() -> None:

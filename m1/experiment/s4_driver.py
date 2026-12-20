@@ -28,6 +28,7 @@ from m1.data.schema import M1Error
 from m1.eval import retrieval as ev
 from m1.eval import retrieval_metrics as rmetrics
 from m1.eval.retrieval import Pair, RankingFreeze
+from m1.experiment.p1_manifest import P1ManifestError, validate_pairs
 from m1.experiment.retrieval_run import (
     RetrievalLedger,
     RetrievalRunRecord,
@@ -82,12 +83,14 @@ class S4Driver:
         corpus_vectors: Mapping[int, Sequence[float]],
         query_vectors: Mapping[int, Sequence[float]],
         max_shards: int | None = None,
+        backend: str = "stdlib",
     ) -> dict:
         runner = ChunkedRankRunner(
             self.directory,
             self.plan,
             corpus_vectors=corpus_vectors,
             query_vectors=query_vectors,
+            backend=backend,
         )
         status = runner.run(max_shards=max_shards)
         if status["state"] != "complete":
@@ -100,21 +103,73 @@ class S4Driver:
         return load_rankings(self.directory / "rankings.jsonl")
 
     # ------------------------------------------------------------------- P1
+    def _validate_coverage(
+        self, rankings: Mapping[str, Sequence[object]], queries: Sequence[str]
+    ) -> None:
+        """Every planned query ranked exactly once — no missing, no extra rows."""
+        expected = set(queries)
+        actual = set(rankings)
+        missing = sorted(expected - actual)
+        if missing:
+            raise DriverError(
+                f"{len(missing)} planned query(ies) have no stored ranking, "
+                f"e.g. {missing[:5]}"
+            )
+        extra = sorted(actual - expected)
+        if extra:
+            raise DriverError(
+                f"{len(extra)} ranking row(s) are not in the plan, e.g. {extra[:5]}"
+            )
+        for key in actual:
+            if not key.isdigit() or str(int(key)) != key:
+                raise DriverError(
+                    f"ranking key {key!r} is not a canonical numeric query id"
+                )
+
     def score_p1(
         self,
         rankings: Mapping[str, Sequence[int]],
         pairs: Sequence[Pair],
         *,
         fold_of: Mapping[str, int] | None = None,
+        expected_pairs: int | None = None,
     ) -> dict:
+        """P1 endpoints + diagnostics from one validated pair mapping.
+
+        Validation runs *before* any number is produced: exact query coverage
+        against the plan, canonical numeric ranking ids, and the frozen mapping
+        contract via :func:`m1.experiment.p1_manifest.validate_pairs` — the same
+        validator the ``p1_pairs.jsonl`` adapter uses, so the endpoints and the
+        diagnostics are always computed from the same pair set. ``expected_pairs``
+        (pass ``config.TEXT_COUNT`` in production) pins the row count.
+        """
         if self.plan.track != "P1":
             raise DriverError(f"score_p1 called on a {self.plan.track} plan")
+        planned = [str(int(q)) for q in self.plan.query_ids]
+        self._validate_coverage(rankings, planned)
+        try:
+            validated = validate_pairs(tuple(pairs), self.plan)
+        except P1ManifestError as exc:
+            raise DriverError(f"pair mapping rejected: {exc}") from None
+        if expected_pairs is not None and len(validated) != int(expected_pairs):
+            raise DriverError(
+                f"expected {expected_pairs} pairs (one per planned query), got "
+                f"{len(validated)}"
+            )
+        if fold_of is not None:
+            missing_folds = sorted(set(planned) - set(fold_of))
+            if missing_folds:
+                raise DriverError(
+                    f"fold_of is missing {len(missing_folds)} planned query(ies), "
+                    f"e.g. {missing_folds[:5]}"
+                )
         ordered = _ids(rankings)
-        endpoints = rmetrics.p1_endpoints(ordered, pairs, fold_of=fold_of)
-        diagnostics = rmetrics.diagnostics(ordered, _relevance_from_pairs(pairs))
+        endpoints = rmetrics.p1_endpoints(ordered, validated, fold_of=fold_of)
+        diagnostics = rmetrics.diagnostics(ordered, _relevance_from_pairs(validated))
         return {
             "track": "P1",
             "claim_scope": "frozen_alignment",
+            "pairs": len(validated),
             **endpoints,
             "diagnostics": diagnostics,
         }
@@ -129,8 +184,22 @@ class S4Driver:
         queries: Sequence[str],
         freeze: RankingFreeze | None = None,
     ) -> dict:
+        """P2 confirmatory score: fractions from corpus labels, AUROC after freeze.
+
+        Coverage is validated first (exactly the plan's queries, ranked exactly
+        once), then the neighbour fractions use *corpus* labels only, the rankings
+        are frozen, and only then are the test labels read — the D17 order.
+        """
         if self.plan.track != "P2":
             raise DriverError(f"score_p2 called on a {self.plan.track} plan")
+        planned = [str(int(q)) for q in self.plan.query_ids]
+        self._validate_coverage(rankings, planned)
+        if set(queries) != set(planned):
+            missing = sorted(set(planned) - set(queries))
+            extra = sorted(set(queries) - set(planned))
+            raise DriverError(
+                f"queries do not match the plan — missing {missing[:5]}, extra {extra[:5]}"
+            )
         gate = freeze or RankingFreeze(stage="P2")
 
         # 1. neighbour fractions use corpus labels only — no test label is in scope
@@ -142,6 +211,12 @@ class S4Driver:
         gate.require_frozen()
 
         # 3. only now do test labels enter
+        missing_labels = [name for name in queries if name not in test_labels]
+        if missing_labels:
+            raise DriverError(
+                f"no test label recorded for {len(missing_labels)} query(ies), "
+                f"e.g. {missing_labels[:5]}"
+            )
         auroc = ev.auroc_from_frozen(fractions, {name: test_labels[name] for name in queries})
         return {
             "track": "P2",

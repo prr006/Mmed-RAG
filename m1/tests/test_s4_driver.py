@@ -62,23 +62,172 @@ def _inputs(plan: rr.RankingPlan):
     return dict(zip(plan.corpus_ids, corpus_rows)), dict(zip(plan.query_ids, query_rows))
 
 
+def _independent_p1_vectors(plan: rr.RankingPlan):
+    """Corpus/query vectors with a *known* ranking, independent of any pair choice.
+
+    Every query is [1, 0, …]; corpus id at plan position 0 is [1, 0, …] (cosine 1)
+    and every other corpus row is [0, 1, 0, …] (cosine 0, ties broken by ascending
+    id). The stored top-15 is therefore exactly the first 15 corpus ids in plan
+    order, and any pair naming a corpus id beyond that is a guaranteed miss —
+    which is what makes the relevance fixture independent of the ranking output.
+    """
+    dim = 8
+    corpus: dict[int, list[float]] = {}
+    for position, item in enumerate(plan.corpus_ids):
+        row = [0.0] * dim
+        row[0 if position == 0 else 1] = 1.0
+        corpus[item] = row
+    queries = {q: [1.0] + [0.0] * (dim - 1) for q in plan.query_ids}
+    return corpus, queries
+
+
 def test_p1_track_runs_rank_score_end_to_end() -> None:
-    """Rank → finalise → load → score produces the D18 endpoints and separated diagnostics."""
-    plan = _plan("P1")
-    corpus, queries = _inputs(plan)
+    """Rank → finalise → load → score with an independent relevance fixture.
+
+    The pairs are derived from the *plan*, never from the ranking output: query 0
+    is paired with corpus position 0 (rank 1), query 1 with corpus position 3
+    (rank 4), and query 2 with corpus position 17 — beyond the stored top-15, a
+    guaranteed miss that must score 0 without raising.
+    """
+    plan = _plan("P1", corpus=20, queries=3, chunk=3)
+    corpus, queries = _independent_p1_vectors(plan)
+    pairs = [
+        Pair(query=str(plan.query_ids[0]), document=str(plan.corpus_ids[0])),   # rank 1
+        Pair(query=str(plan.query_ids[1]), document=str(plan.corpus_ids[3])),   # rank 4
+        Pair(query=str(plan.query_ids[2]), document=str(plan.corpus_ids[17])),  # absent
+    ]
     with tempfile.TemporaryDirectory() as tmp:
         driver = drv.S4Driver(plan=plan, directory=Path(tmp))
         result = driver.rank(corpus_vectors=corpus, query_vectors=queries)
         assert result["state"] == "complete"
 
         rankings, _meta = driver.load()
-        pairs = [Pair(query=str(q), document=str(row[0][0])) for q, row in zip(plan.query_ids, rankings.values())]
         summary = driver.score_p1({str(k): v for k, v in rankings.items()}, pairs)
         assert summary["claim_scope"] == "frozen_alignment"
+        assert summary["pairs"] == 3
+        assert summary["n_queries"] == 3, "the miss stays in the denominator"
         assert set(summary["endpoints"]) == {"recall@1", "recall@5", "recall@10", "mrr@10"}
-        assert summary["endpoints"]["recall@1"] == 1.0
+        # hand computation over ranks 1, 4, absent:
+        assert summary["endpoints"]["recall@1"] == 1 / 3
+        assert summary["endpoints"]["recall@5"] == 2 / 3
+        assert summary["endpoints"]["recall@10"] == 2 / 3
+        expected_mrr = (1.0 + 1 / 4 + 0.0) / 3
+        assert abs(summary["endpoints"]["mrr@10"] - expected_mrr) < 1e-12
+        assert summary["rank_distribution"]["beyond10"] == 1
         assert summary["diagnostics"]
         assert not set(summary["diagnostics"]) & set(summary["endpoints"])
+
+
+def test_score_p1_rejects_coverage_and_pairing_defects() -> None:
+    """score_p1 refuses missing/extra ranking rows and broken pair mappings."""
+    plan = _plan("P1", corpus=20, queries=3, chunk=3)
+    corpus, queries = _independent_p1_vectors(plan)
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = drv.S4Driver(plan=plan, directory=Path(tmp))
+        driver.rank(corpus_vectors=corpus, query_vectors=queries)
+        rankings, _meta = driver.load()
+        pairs = [
+            Pair(query=str(plan.query_ids[0]), document=str(plan.corpus_ids[0])),
+            Pair(query=str(plan.query_ids[1]), document=str(plan.corpus_ids[1])),
+            Pair(query=str(plan.query_ids[2]), document=str(plan.corpus_ids[2])),
+        ]
+
+        # missing ranking row
+        short = {k: v for k, v in rankings.items() if k != str(plan.query_ids[2])}
+        try:
+            driver.score_p1(short, pairs)
+        except drv.DriverError as exc:
+            assert "no stored ranking" in str(exc)
+        else:
+            raise AssertionError("a missing ranking query scored without complaint")
+
+        # extra ranking row
+        extra = dict(rankings)
+        extra["999999"] = [(0, 1.0)]
+        try:
+            driver.score_p1(extra, pairs)
+        except drv.DriverError as exc:
+            assert "not in the plan" in str(exc)
+        else:
+            raise AssertionError("an extra ranking query scored without complaint")
+
+        # duplicate pair for one query, none for another
+        broken = [pairs[0], pairs[0], pairs[2]]
+        try:
+            driver.score_p1(rankings, broken)
+        except drv.DriverError as exc:
+            assert "more than one pair" in str(exc) or "have no pair" in str(exc)
+        else:
+            raise AssertionError("a duplicated pair scored without complaint")
+
+        # document outside the planned corpus
+        stray = [pairs[0], pairs[1], Pair(query=str(plan.query_ids[2]), document="424242")]
+        try:
+            driver.score_p1(rankings, stray)
+        except drv.DriverError as exc:
+            assert "not in the planned corpus" in str(exc)
+        else:
+            raise AssertionError("an out-of-corpus document scored without complaint")
+
+        # non-canonical / non-numeric pair id
+        bad_id = [pairs[0], pairs[1], Pair(query=str(plan.query_ids[2]), document="007")]
+        try:
+            driver.score_p1(rankings, bad_id)
+        except drv.DriverError as exc:
+            assert "canonical" in str(exc)
+        else:
+            raise AssertionError("a non-canonical id scored without complaint")
+
+        # expected_pairs pins the production row count
+        try:
+            driver.score_p1(rankings, pairs, expected_pairs=7000)
+        except drv.DriverError as exc:
+            assert "expected 7000 pairs" in str(exc)
+        else:
+            raise AssertionError("a row-count mismatch scored without complaint")
+
+        # exact pair set still scores cleanly (the positive control)
+        ok = driver.score_p1(rankings, pairs, expected_pairs=3)
+        assert ok["pairs"] == 3
+
+
+def test_score_p2_rejects_coverage_defects() -> None:
+    """P2 scoring refuses queries that do not match the plan exactly."""
+    plan = _plan("P2", corpus=20, queries=6)
+    corpus, queries = _inputs(plan)
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = drv.S4Driver(plan=plan, directory=Path(tmp))
+        driver.rank(corpus_vectors=corpus, query_vectors=queries)
+        rankings, _meta = driver.load()
+
+        corpus_labels = {item: (1 if item % 2 else 0) for item in plan.corpus_ids}
+        test_labels = {str(q): 1 for q in plan.query_ids}
+
+        # missing query from the queries list
+        try:
+            driver.score_p2(
+                rankings,
+                corpus_labels=corpus_labels,
+                test_labels=test_labels,
+                queries=[str(q) for q in plan.query_ids][:-1],
+            )
+        except drv.DriverError as exc:
+            assert "do not match the plan" in str(exc)
+        else:
+            raise AssertionError("a shortened query list scored without complaint")
+
+        # missing test label for a planned query
+        try:
+            driver.score_p2(
+                rankings,
+                corpus_labels=corpus_labels,
+                test_labels={str(plan.query_ids[0]): 1},
+                queries=[str(q) for q in plan.query_ids],
+            )
+        except drv.DriverError as exc:
+            assert "no test label" in str(exc)
+        else:
+            raise AssertionError("a missing test label raised KeyError instead of DriverError")
 
 
 def test_p2_track_scores_frozen_auroc() -> None:

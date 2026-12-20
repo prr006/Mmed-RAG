@@ -33,7 +33,8 @@ from typing import Mapping, Sequence
 
 from m1 import config
 from m1.data.schema import M1Error
-from m1.retrieval.corpus import SearchOutcome, search
+from m1.retrieval.corpus import SearchOutcome
+from m1.retrieval.numpy_backend import search_auto
 from m1.retrieval.ranking import Ranked
 
 #: Depth a stored ranking must carry. Derived from every approved consumer.
@@ -202,11 +203,23 @@ class ChunkedRankRunner:
         *,
         corpus_vectors: Mapping[int, Sequence[float]],
         query_vectors: Mapping[int, Sequence[float]],
+        backend: str = "stdlib",
     ) -> None:
+        from m1.retrieval.numpy_backend import BACKENDS  # local: keeps import light
+
+        if backend not in BACKENDS:
+            raise RankRunError(f"unknown backend {backend!r}; known: {BACKENDS}")
         self.directory = Path(directory)
         self.plan = plan
+        self.backend = backend
         self._corpus = {int(k): tuple(float(x) for x in v) for k, v in corpus_vectors.items()}
         self._queries = {int(k): tuple(float(x) for x in v) for k, v in query_vectors.items()}
+
+        # A runner built with no vectors at all is status/finalize-only: it can
+        # read and verify shards, but never write one (see run()).
+        self._status_only = not self._corpus and not self._queries
+        if self._status_only:
+            return
 
         missing_corpus = [i for i in plan.corpus_ids if i not in self._corpus]
         missing_queries = [i for i in plan.query_ids if i not in self._queries]
@@ -236,6 +249,13 @@ class ChunkedRankRunner:
                 raise RankRunError(
                     f"{path.name}: plan digest {meta.plan_digest[:12]}… does not match this plan "
                     f"({self.plan.digest[:12]}…) — refusing to mix results from two plans"
+                )
+            shard_backend = str(raw.get("backend", "stdlib"))
+            if shard_backend != self.backend:
+                raise RankRunError(
+                    f"{path.name}: shard was produced by backend {shard_backend!r} but "
+                    f"this run requests {self.backend!r} — refusing to mix backends "
+                    "in one ranking"
                 )
             content_path, _ = _shard_paths(self.directory, meta.index)
             if not content_path.is_file():
@@ -283,6 +303,11 @@ class ChunkedRankRunner:
     # -------------------------------------------------------------------- run
     def run(self, *, max_shards: int | None = None) -> dict:
         """Complete shards until done or until ``max_shards`` more have been written."""
+        if self._status_only:
+            raise RankRunError(
+                "this runner holds no vectors (status/finalize only) — construct it "
+                "with corpus_vectors and query_vectors to rank"
+            )
         self.shard_dir.mkdir(parents=True, exist_ok=True)
         existing = self.shards()
         written = 0
@@ -301,11 +326,12 @@ class ChunkedRankRunner:
         # Ask for one extra candidate so the k / k+1 boundary can be tested. The extra
         # row is never stored; it exists only to answer "is this cut ambiguous?".
         depth = self.plan.k_store + 1 if len(self.plan.corpus_ids) > self.plan.k_store else self.plan.k_store
-        outcome: SearchOutcome = search(
+        outcome: SearchOutcome = search_auto(
             self.plan.corpus_ids,
             [self._corpus[i] for i in self.plan.corpus_ids],
             [self._queries[i] for i in query_ids],
             depth,
+            backend=self.backend,
             chunk_rows=self.plan.chunk_queries,
             metric=self.plan.metric,
         )
@@ -334,7 +360,8 @@ class ChunkedRankRunner:
             boundary_ties=ties,
             plan_digest=self.plan.digest,
         )
-        _write_lf_bytes(meta_path, json.dumps(meta.to_dict(), indent=2, sort_keys=True) + "\n")
+        meta_payload = meta.to_dict() | {"backend": self.backend}
+        _write_lf_bytes(meta_path, json.dumps(meta_payload, indent=2, sort_keys=True) + "\n")
         return meta
 
     # --------------------------------------------------------------- finalise
@@ -363,6 +390,7 @@ class ChunkedRankRunner:
             "plan": self.plan.to_dict(),
             "plan_digest": self.plan.digest,
             "k_store": self.plan.k_store,
+            "backend": self.backend,
             "queries": total,
             "corpus": len(self.plan.corpus_ids),
             "boundary_ties": sum(m.boundary_ties for m in metas),

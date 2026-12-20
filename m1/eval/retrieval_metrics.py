@@ -57,21 +57,36 @@ def p1_endpoints(
 ) -> dict:
     """Pooled R@1/5/10 and MRR@10 over the paired reports, plus fold dispersion.
 
-    ``rankings`` is keyed by the *document id* of the query, which for P1 is the
-    filename; ``pairs`` supplies the relevant (paired) document for each query.
+    ``rankings`` is keyed by the query id; ``pairs`` supplies the relevant (paired)
+    document for each query, exactly one pair per query.
+
+    A paired report absent from the stored ranking — the P1 ``k_store=15`` cut
+    placing it beyond the window, for instance — is a legitimate **miss**, not an
+    error: that query scores 0.0 on all four endpoints, stays in the denominator,
+    and lands in the ``beyond10`` bucket of the rank distribution. Refusing the
+    score would discard exactly the queries on which the retriever did worst.
+
+    The rev-2 *construction* (a corpus built without the paired report) remains
+    refused — separately, by ``assert_paired_in_corpus`` and the frozen pair
+    manifest adapter, where the absence is a structural defect rather than a
+    ranking outcome. A query with no stored ranking row at all is still an error
+    (``_ordered``): scoring must never silently drop a query the plan says exists.
     """
     if not pairs:
         raise MetricsError("no P1 pairs to score")
     per_query: dict[str, dict[str, float]] = {}
+    seen: set[str] = set()
     for pair in pairs:
+        if pair.query in seen:
+            raise MetricsError(
+                f"query {pair.query!r} has more than one pair — exactly one pair per "
+                "query is required"
+            )
+        seen.add(pair.query)
         ordered = _ordered(rankings, pair.query)
         relevant = int(pair.document) if pair.document.isdigit() else pair.document
         rank = rank_of(ordered, relevant)  # type: ignore[arg-type]
-        if rank is None:
-            raise MetricsError(
-                f"query {pair.query!r}: its paired report is absent from the stored ranking — "
-                "this is the rev-2 construction and cannot be scored"
-            )
+        # rank is None → miss: zeros below, denominator kept (see docstring).
         per_query[pair.query] = {
             "recall@1": metrics.recall_at_k(rank, 1),
             "recall@5": metrics.recall_at_k(rank, 5),
