@@ -64,6 +64,45 @@ TRAIN, VAL, TEST = 4, 2, 2
 IMAGE_COUNT = TRAIN + VAL + TEST
 
 
+#: The frozen image manifest exactly as it is shipped (observed in production). It carries no
+#: schema id and no payload digest block: the payload is bound by the §8.2 approved digest and
+#: every claim below is checked against the artefacts on disk.
+PRODUCTION_IMAGE_MANIFEST: dict = {
+    "config": {
+        "model": "RN50",
+        "checkpoint_sha256": (
+            "3c35fde8157cb414d4c6d04be39c69d16077b4ba8c604d1549f1f7511df16972"
+        ),
+        "precision": "FP32",
+        "batch_size": 8,
+        "embedding_dimension": 1024,
+        "total_images": 10000,
+        "splits": {"Training": 7000, "Validation": 1000, "Test": 2000},
+    },
+    "records_sha256": "84be486b2b919331e10b5578f84b7fe17e1e76955c74d56e694f62a7ff6f2b12",
+    "processed_count": 10000,
+    "status": "COMPLETE",
+}
+
+
+def _scaled_production_manifest(records_path: Path) -> dict:
+    """The production manifest scaled to the synthetic fixture — only counts and hashes differ."""
+    doc = json.loads(json.dumps(PRODUCTION_IMAGE_MANIFEST))
+    doc["config"]["total_images"] = IMAGE_COUNT
+    doc["config"]["splits"] = {"Training": TRAIN, "Validation": VAL, "Test": TEST}
+    doc["processed_count"] = IMAGE_COUNT
+    doc["records_sha256"] = sha256_file(records_path)
+    return doc
+
+
+def _set_dotted(document: dict, path: str, value: object) -> None:
+    parts = path.split(".")
+    target = document
+    for part in parts[:-1]:
+        target = target[part]
+    target[parts[-1]] = value
+
+
 class Raises:
     """A stdlib ``pytest.raises`` stand-in that keeps the exception for inspection."""
 
@@ -221,6 +260,8 @@ def _dataset(
     image: dict | None = None,
     text: dict | None = None,
     stats: dict | None = None,
+    image_style: str = "payload_model",
+    log_mutations: dict | None = None,
 ) -> dict:
     """A complete synthetic P1 input set: payloads, records, CSV, manifests, sidecar."""
     root = Path(root)
@@ -240,7 +281,7 @@ def _dataset(
     text_spec, _ = fx.artifact(
         root, fx.unit_rows(TRAIN, config.EMBED_DIM), name="text_embeddings.npy", role="text"
     )
-    return {
+    inputs = {
         "images": root / "embeddings.npy",
         "records_path": records_path,
         "image_manifest": _image_manifest(
@@ -255,6 +296,17 @@ def _dataset(
         "checkpoint_sha256": CHECKPOINT,
         "expectations": P1Expectations.synthetic(text_count=TRAIN, image_count=IMAGE_COUNT),
     }
+    if image_style == "extraction_log":
+        manifest = _scaled_production_manifest(records_path)
+        for path, value in (log_mutations or {}).items():
+            _set_dotted(manifest, path, value)
+        inputs["image_manifest"].write_text(json.dumps(manifest), encoding="utf-8")
+        inputs["expectations"] = P1Expectations.synthetic(
+            text_count=TRAIN,
+            image_count=IMAGE_COUNT,
+            image_payload_sha256=sha256_file(inputs["images"]),
+        )
+    return inputs
 
 
 def _prep(**kwargs):
@@ -317,7 +369,7 @@ def test_valid_preparation_builds_plan_pairs_and_report():
 
     # unresolved schema items are recorded, never silently absorbed
     assert any("text payload digest" in item for item in report["unresolved"])
-    assert any("image manifest schema id absent" in item for item in report["unresolved"])
+    assert any("image manifest identity" in item for item in report["unresolved"])
     assert any("token-statistics sidecar" in item for item in report["unresolved"])
     # the text order is attributed to the extractor, and the payload is bound to the manifest
     assert report["text_order"]["source"] == "annotation CSV, training rows, file order"
@@ -645,7 +697,163 @@ def test_manifest_declared_dtype_is_checked():
 
 
 # --------------------------------------------------------------------------- #
-# 7. Manifest schemas: the shaped evidence, and nothing invented
+# 7. The frozen image manifest: an extraction log with no payload digest
+# --------------------------------------------------------------------------- #
+def test_production_image_manifest_is_recognised_exactly():
+    """The shipped manifest's own bytes parse into the facts it states — nothing invented."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "manifest.json"
+        path.write_text(json.dumps(PRODUCTION_IMAGE_MANIFEST), encoding="utf-8")
+        facts = adapter.read_manifest(path, "image", require_identifier=True)
+
+        assert facts.style == "extraction_log"
+        assert facts.schema is None
+        assert facts.payload_sha256 is None  # the log declares no payload digest
+        assert facts.checkpoint_sha256 == PRODUCTION_IMAGE_MANIFEST["config"]["checkpoint_sha256"]
+        assert facts.identifier == "RN50"
+        log = facts.extraction_log
+        assert log is not None
+        assert (log.model, log.precision) == ("RN50", "FP32")
+        assert (log.embedding_dimension, log.total_images) == (1024, 10000)
+        assert dict(log.splits) == {"Training": 7000, "Validation": 1000, "Test": 2000}
+        assert log.records_sha256 == PRODUCTION_IMAGE_MANIFEST["records_sha256"]
+        assert (log.processed_count, log.status) == (10000, "COMPLETE")
+
+
+def test_extraction_log_manifest_is_accepted():
+    """A complete extraction log drives a full preparation, invariants intact."""
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = _dataset(Path(tmp), image_style="extraction_log")
+        prep = prepare_p1(**inputs)
+
+        schemas = prep.report["schemas"]["image_manifest"]
+        assert schemas["style"] == "extraction_log"
+        assert schemas["extraction_log"]["splits"] == {
+            "Training": TRAIN, "Validation": VAL, "Test": TEST
+        }
+        assert schemas["extraction_log"]["status"] == "COMPLETE"
+        assert prep.report["inputs"]["images"]["sha256"] == sha256_file(inputs["images"])
+        # the P1 invariants are untouched by the new manifest shape
+        assert prep.report["text_order"]["records_order_agrees"] is True
+        assert prep.report["namespaces"]["disjoint"] is True
+        assert prep.plan.corpus_artifact_sha256 == prep.text.file_sha256
+        for row in prep.pair_rows():
+            assert prep.query_filename(row["query_id"]) == row["filename"]
+            assert prep.document_filename(row["corpus_id"]) == row["filename"]
+
+
+def test_extraction_log_values_are_checked():
+    """Every claim in the log is fail-closed: mutate one value, get one refusal."""
+    cases = {
+        "config.model": ("RN34", "config.model"),
+        "config.precision": ("FP16", "config.precision"),
+        "config.embedding_dimension": (512, "embedding_dimension"),
+        "config.total_images": (IMAGE_COUNT - 1, "total_images"),
+        "config.splits.Training": (TRAIN - 1, "config.splits"),
+        "config.checkpoint_sha256": ("9" * 64, "different checkpoints"),
+        "records_sha256": ("1" * 64, "records_sha256"),
+        "processed_count": (IMAGE_COUNT - 1, "processed_count"),
+        "status": ("PARTIAL", "status"),
+    }
+    for path, (value, needle) in cases.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = _dataset(Path(tmp), image_style="extraction_log",
+                              log_mutations={path: value})
+            with Raises(PrepareError) as caught:
+                prepare_p1(**inputs)
+            message = str(caught.value)
+            assert needle in message, f"{path}={value!r} refused with: {message}"
+
+
+def test_extraction_log_status_must_be_complete():
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = _dataset(Path(tmp), image_style="extraction_log",
+                          log_mutations={"status": "IN_PROGRESS"})
+        with Raises(PrepareError) as caught:
+            prepare_p1(**inputs)
+        assert "unfinished extraction" in str(caught.value)
+
+
+def test_extraction_log_split_counts_must_match_the_records():
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = _dataset(Path(tmp), image_style="extraction_log",
+                          log_mutations={"config.splits.Validation": VAL + 1})
+        with Raises(PrepareError) as caught:
+            prepare_p1(**inputs)
+        assert "config.splits" in str(caught.value)
+
+
+def test_extraction_log_records_digest_must_match_the_file():
+    """The production records digest against a different records file is refused."""
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = _dataset(Path(tmp), image_style="extraction_log")
+        doc = json.loads(inputs["image_manifest"].read_text(encoding="utf-8"))
+        doc["records_sha256"] = PRODUCTION_IMAGE_MANIFEST["records_sha256"]
+        inputs["image_manifest"].write_text(json.dumps(doc), encoding="utf-8")
+        with Raises(PrepareError) as caught:
+            prepare_p1(**inputs)
+        assert "records_sha256" in str(caught.value)
+
+
+def test_extraction_log_is_validated_even_beside_a_payload_block():
+    """A manifest that declares both is held to both — the log cannot slip past unread."""
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = _dataset(Path(tmp))
+        doc = json.loads(inputs["image_manifest"].read_text(encoding="utf-8"))
+        log = _scaled_production_manifest(inputs["records_path"])
+        doc.update({"config": log["config"], "records_sha256": log["records_sha256"],
+                    "processed_count": log["processed_count"], "status": "ABORTED"})
+        inputs["image_manifest"].write_text(json.dumps(doc), encoding="utf-8")
+        with Raises(PrepareError) as caught:
+            prepare_p1(**inputs)
+        assert "status" in str(caught.value)
+
+        doc["status"] = "COMPLETE"
+        inputs["image_manifest"].write_text(json.dumps(doc), encoding="utf-8")
+        prep = prepare_p1(**inputs)
+        assert prep.report["schemas"]["image_manifest"]["style"] == "payload_block"
+        assert prep.report["schemas"]["image_manifest"]["extraction_log"]["status"] == "COMPLETE"
+
+
+def test_extraction_log_requires_a_records_digest():
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = _dataset(Path(tmp), image_style="extraction_log")
+        doc = json.loads(inputs["image_manifest"].read_text(encoding="utf-8"))
+        del doc["records_sha256"]
+        inputs["image_manifest"].write_text(json.dumps(doc), encoding="utf-8")
+        with Raises(PrepareError) as caught:
+            prepare_p1(**inputs)
+        assert "records_sha256" in str(caught.value)
+
+
+def test_extraction_log_payload_digest_resolves_to_the_approved_constant():
+    """No declared digest ⇒ production binds the payload to §8.2 and hashes it independently."""
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = _dataset(Path(tmp), image_style="extraction_log")
+        inputs["expectations"] = P1Expectations.synthetic(
+            text_count=TRAIN, image_count=IMAGE_COUNT, check_approved_digests=True
+        )
+        with _patched(APPROVED_CHECKPOINT_SHA256=CHECKPOINT):
+            with Raises(ArtifactError) as caught:
+                prepare_p1(**inputs)
+        # the payload is hashed and compared with the approved §8.2 digest, not trusted
+        assert "digest mismatch" in str(caught.value)
+        assert adapter.APPROVED_IMAGE_PAYLOAD_SHA256 in str(caught.value)
+
+
+def test_extraction_log_without_any_expected_digest_is_refused():
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = _dataset(Path(tmp), image_style="extraction_log")
+        inputs["expectations"] = P1Expectations.synthetic(
+            text_count=TRAIN, image_count=IMAGE_COUNT
+        )
+        with Raises(PrepareError) as caught:
+            prepare_p1(**inputs)
+        assert "no payload digest" in str(caught.value)
+
+
+# --------------------------------------------------------------------------- #
+# 8. Manifest schemas: the shaped evidence, and nothing invented
 # --------------------------------------------------------------------------- #
 def test_image_manifest_from_bundle_provenance_is_accepted():
     """The image manifest as :meth:`Bundle.provenance` writes it — every field verified."""
@@ -677,7 +885,7 @@ def test_image_manifest_from_bundle_provenance_is_accepted():
         assert prep.report["schemas"]["image_manifest"]["payload_block"] == "image_emb"
         assert prep.report["schemas"]["image_manifest"]["checkpoint_block"] == "checkpoint"
         assert prep.report["schemas"]["image_manifest"]["schema"] == provenance["schema"]
-        assert not any("schema id absent" in item for item in prep.unresolved)
+        assert not any("image manifest identity" in item for item in prep.unresolved)
         # the producer's array digest and byte count were verified against the real payload
         assert prep.image.array_sha256 == provenance["image_emb"]["array_sha256"]
         assert prep.image.nbytes == provenance["image_emb"]["nbytes"]
@@ -731,7 +939,10 @@ def test_image_manifest_without_a_known_block_is_refused():
         inputs["image_manifest"].write_text(json.dumps(doc), encoding="utf-8")
         with Raises(PrepareError) as caught:
             prepare_p1(**inputs)
-        assert "has no payload block" in str(caught.value)
+        message = str(caught.value)
+        assert "has no payload block" in message
+        # the refusal names every shape the adapter does understand
+        assert "extraction-log shape" in message
 
 
 def test_text_manifest_schema_id_is_enforced():

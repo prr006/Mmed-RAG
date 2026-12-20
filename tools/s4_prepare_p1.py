@@ -39,11 +39,16 @@ Schema sources (no invented aliases)
                      ``model{identifier, checkpoint_sha256, tokenizer_context_length,
                      expected_context_length}``, ``tokens{n, n_truncated, max_tokens,
                      histogram}``, ``provenance{code_sha, wall_clock_s}``;
-    image manifest — no producer exists in this repository, so its structure is only checked
-                     against the two shapes the codebase writes (``payload``+``model`` from
-                     ``build_manifest``/``tools/s4_benchmark.py``, ``image_emb``+``checkpoint``
-                     from :meth:`m1.embedding.bundle.Bundle.provenance`), and its own schema id
-                     is reported as unverified when absent;
+    image manifest — three shapes are recognised, none schema-tagged in the frozen artefact:
+                     the ``payload``+``model`` blocks (``build_manifest`` /
+                     ``tools/s4_benchmark.py``), the ``image_emb``+``checkpoint`` blocks
+                     (:meth:`m1.embedding.bundle.Bundle.provenance`), and the **extraction log**
+                     actually shipped (``config{model, checkpoint_sha256, precision,
+                     embedding_dimension, total_images, splits}`` + ``records_sha256`` +
+                     ``processed_count`` + ``status``). The log declares no payload digest, so
+                     ``embeddings.npy`` is hashed independently and must equal the §8.2 approved
+                     digest, and every log claim is checked against the payload, the records and
+                     the alignment (:func:`validate_extraction_log`);
     token sidecar  — key names follow :func:`m1.embedding.text_extract.token_stats` plus the
                      manifests' ``file_sha256`` convention; no producer exists, so the schema
                      is reported as adapter-defined.
@@ -134,6 +139,10 @@ CHECKPOINT_DIGEST_KEYS = ("checkpoint_sha256", "sha256")
 #: does not write it; when a manifest does carry it, it is verified.
 TEXT_ORDER_DIGEST_KEY = "texts_sha256"
 
+#: The image-side extraction log records the encoder it ran; P1 is pinned to this pair.
+EXPECTED_IMAGE_MODEL = "RN50"
+EXPECTED_IMAGE_PRECISION = "FP32"
+
 #: The files whose content defines the extraction: the order of the text rows and the encode
 #: call that produced them. ``provenance.code_sha`` must leave these unchanged since the commit
 #: it names, or it describes code that no longer exists in this tree.
@@ -199,19 +208,105 @@ def _need(block: Mapping[str, object], keys: Sequence[str], *, role: str, what: 
     )
 
 
+def _require_int(block: Mapping[str, object], key: str, *, role: str, where: str) -> int:
+    value = block.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PrepareError(f"{role} manifest {where}{key!r} is missing or not an integer")
+    return value
+
+
+def _require_str(block: Mapping[str, object], key: str, *, role: str, where: str) -> str:
+    value = block.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise PrepareError(f"{role} manifest {where}{key!r} is missing or not a non-empty string")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionLog:
+    """The image extraction log's own record of what it did — the production manifest shape.
+
+    Recognised by structure, not by a schema id: the frozen image manifest carries no ``schema``
+    field and no payload digest block at all, so its payload is bound by the approved §8.2
+    digest instead (see :func:`prepare_p1`).
+    """
+
+    model: str
+    precision: str
+    embedding_dimension: int
+    total_images: int
+    splits: Mapping[str, int]
+    checkpoint_sha256: str
+    records_sha256: str
+    processed_count: int
+    status: str
+
+    def report(self) -> dict:
+        return {
+            "model": self.model,
+            "precision": self.precision,
+            "embedding_dimension": self.embedding_dimension,
+            "total_images": self.total_images,
+            "splits": dict(self.splits),
+            "checkpoint_sha256": self.checkpoint_sha256,
+            "records_sha256": self.records_sha256,
+            "processed_count": self.processed_count,
+            "status": self.status,
+        }
+
+
+def _looks_like_extraction_log(document: Mapping[str, object]) -> bool:
+    """The image extraction log: a ``config`` block plus its completion record."""
+    if not isinstance(document.get("config"), Mapping):
+        return False
+    return any(key in document for key in ("records_sha256", "processed_count", "status"))
+
+
+def parse_extraction_log(document: Mapping[str, object], role: str) -> ExtractionLog:
+    """Parse the image extraction log, refusing anything missing or mistyped."""
+    config = _block(document, "config", role)
+    if not config:
+        raise PrepareError(f"{role} manifest has no 'config' block to describe its extraction")
+    splits_raw = config.get("splits")
+    if not isinstance(splits_raw, Mapping) or not splits_raw:
+        raise PrepareError(f"{role} manifest config field 'splits' is missing or not an object")
+    splits: dict[str, int] = {}
+    for key, value in splits_raw.items():
+        if not isinstance(key, str):
+            raise PrepareError(f"{role} manifest config.splits has a non-string key")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise PrepareError(
+                f"{role} manifest config.splits[{key!r}] is not an integer"
+            )
+        splits[key] = value
+    return ExtractionLog(
+        model=_require_str(config, "model", role=role, where="config."),
+        precision=_require_str(config, "precision", role=role, where="config."),
+        embedding_dimension=_require_int(config, "embedding_dimension", role=role, where="config."),
+        total_images=_require_int(config, "total_images", role=role, where="config."),
+        splits=splits,
+        checkpoint_sha256=_require_str(config, "checkpoint_sha256", role=role, where="config."),
+        records_sha256=_require_str(document, "records_sha256", role=role, where=""),
+        processed_count=_require_int(document, "processed_count", role=role, where=""),
+        status=_require_str(document, "status", role=role, where=""),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ManifestFacts:
     """The parts of an artefact manifest this preparation depends on."""
 
     doc: Mapping[str, object]
+    style: str
     payload_block: str
     payload: Mapping[str, object]
-    payload_sha256: str
+    payload_sha256: str | None
     checkpoint_block: str
     checkpoint_sha256: str
     identifier: str | None
     schema: str | None
     code_sha: str | None
+    extraction_log: ExtractionLog | None = None
 
 
 def read_manifest(
@@ -246,7 +341,36 @@ def read_manifest(
     elif not isinstance(schema, str) or not schema:
         schema = None
 
-    payload_key, payload = _first_block(document, PAYLOAD_BLOCKS[role], role=role, what="payload")
+    payload_key: str | None = None
+    payload: Mapping[str, object] = {}
+    try:
+        payload_key, payload = _first_block(
+            document, PAYLOAD_BLOCKS[role], role=role, what="payload"
+        )
+    except PrepareError as exc:
+        if role != "image" or not _looks_like_extraction_log(document):
+            if role == "image":
+                raise PrepareError(
+                    f"{exc}; it is also not the extraction-log shape the frozen manifest uses "
+                    "(config + records_sha256 + processed_count + status)"
+                ) from None
+            raise
+    if payload_key is None:
+        # The frozen image manifest: an extraction log, no payload digest block at all.
+        log = parse_extraction_log(document, role)
+        return ManifestFacts(
+            doc=document,
+            style="extraction_log",
+            payload_block="",
+            payload={},
+            payload_sha256=None,
+            checkpoint_block="config",
+            checkpoint_sha256=log.checkpoint_sha256,
+            identifier=log.model,
+            schema=schema if isinstance(schema, str) else None,
+            code_sha=None,
+            extraction_log=log,
+        )
     checkpoint_key, checkpoint = _first_block(
         document, CHECKPOINT_BLOCKS, role=role, what="checkpoint"
     )
@@ -261,8 +385,15 @@ def read_manifest(
             "the extractor, so an unattributed manifest cannot be trusted to define it"
         )
 
+    # A manifest may also carry the extraction log beside a payload block: validate it too.
+    log = (
+        parse_extraction_log(document, role)
+        if role == "image" and _looks_like_extraction_log(document)
+        else None
+    )
     return ManifestFacts(
         doc=document,
+        style="payload_block",
         payload_block=payload_key,
         payload=payload,
         payload_sha256=str(_need(payload, PAYLOAD_DIGEST_KEYS, role=role, what="payload digest")),
@@ -273,6 +404,7 @@ def read_manifest(
         identifier=identifier if isinstance(identifier, str) else None,
         schema=schema if isinstance(schema, str) else None,
         code_sha=code_sha if isinstance(code_sha, str) else None,
+        extraction_log=log,
     )
 
 
@@ -332,6 +464,65 @@ def _check_payload_path(
     if role == "text" and not declared.replace("\\", "/").endswith(PLANNED_TEXT_PATH):
         notes.append(
             f"text payload location differs from plan §7 ({PLANNED_TEXT_PATH}): {declared!r}"
+        )
+
+
+def validate_extraction_log(
+    log: ExtractionLog,
+    *,
+    image_info: ArtifactInfo,
+    counts: Mapping[str, int],
+    image_count: int,
+    records_digest: str,
+) -> None:
+    """Every claim the image extraction log makes must hold against the artefacts on disk."""
+    if log.model.strip().upper() != EXPECTED_IMAGE_MODEL:
+        raise PrepareError(
+            f"image manifest config.model {log.model!r} != {EXPECTED_IMAGE_MODEL!r} — P1 is "
+            "pinned to the approved encoder pair"
+        )
+    if log.precision.strip().upper() != EXPECTED_IMAGE_PRECISION:
+        raise PrepareError(
+            f"image manifest config.precision {log.precision!r} != {EXPECTED_IMAGE_PRECISION!r} "
+            "— mixed precision is refused (K16)"
+        )
+    if log.embedding_dimension != config.EMBED_DIM:
+        raise PrepareError(
+            f"image manifest config.embedding_dimension {log.embedding_dimension} != "
+            f"{config.EMBED_DIM} (K16)"
+        )
+    if log.total_images != image_count or log.total_images != image_info.count:
+        raise PrepareError(
+            f"image manifest config.total_images {log.total_images} != {image_count} expected / "
+            f"{image_info.count} rows in the payload"
+        )
+    normalized: dict[str, int] = {}
+    for key, value in log.splits.items():
+        try:
+            normalized[config.resolve_split(key)] = value
+        except config.ConfigError:
+            raise PrepareError(
+                f"image manifest config.splits names unknown split {key!r}"
+            ) from None
+    expected_splits = {split: count for split, count in counts.items()}
+    if dict(normalized) != expected_splits:
+        raise PrepareError(
+            f"image manifest config.splits {dict(normalized)} != the records' {expected_splits}"
+        )
+    if log.records_sha256.lower() != records_digest.lower():
+        raise PrepareError(
+            f"image manifest records_sha256 {log.records_sha256[:12]}… != the records file's "
+            f"{records_digest[:12]}… — the log describes a different records file"
+        )
+    if log.processed_count != log.total_images or log.processed_count != image_info.count:
+        raise PrepareError(
+            f"image manifest processed_count {log.processed_count} != total_images "
+            f"{log.total_images} / {image_info.count} payload rows"
+        )
+    if log.status.strip().upper() != "COMPLETE":
+        raise PrepareError(
+            f"image manifest status {log.status!r} != 'COMPLETE' — an unfinished extraction "
+            "cannot be prepared"
         )
 
 
@@ -519,6 +710,9 @@ class P1Expectations:
     dim: int = config.EMBED_DIM
     check_values: bool = True
     check_approved_digests: bool = True
+    #: Test-only: expected image payload digest for manifests that declare none (the frozen
+    #: extraction log carries no payload digest). Production resolves it to the §8.2 constant.
+    image_payload_sha256: str | None = None
     #: Test-only hook: force the corpus namespace base so an overlap can be demonstrated.
     corpus_id_base: int | None = None
 
@@ -680,11 +874,15 @@ def prepare_p1(
         require_code_sha=True,
     )
     if image_facts.schema is None:
-        notes.append(
-            "image manifest carries no schema id; its structure was checked against the blocks "
-            f"this repository writes (`{image_facts.payload_block}` + "
-            f"`{image_facts.checkpoint_block}`) but nothing confirms the producer"
+        recognised = (
+            "the frozen extraction log (config + records_sha256 + processed_count + status), "
+            "whose every stated fact is checked against the payload, the records and the "
+            "alignment, with the payload bound by the §8.2 approved digest"
+            if image_facts.style == "extraction_log"
+            else f"the `{image_facts.payload_block}` + `{image_facts.checkpoint_block}` blocks "
+            "this repository writes"
         )
+        notes.append("image manifest declares no schema id; it was matched by shape: " + recognised)
 
     # ---- 2. the text tower must share the image encoder's 77-token window (§7.1)
     for source, holder in (
@@ -720,11 +918,26 @@ def prepare_p1(
         )
 
     # ---- 4. artefacts: header, dtype, length, digest (K15/K16), and declared facts
+    # The extraction-log manifest declares no payload digest, so the payload is bound by the
+    # §8.2 approved digest, hashed independently here (never taken on trust from a manifest).
+    image_digest = image_facts.payload_sha256
+    if image_digest is None:
+        image_digest = exp.image_payload_sha256 or (
+            APPROVED_IMAGE_PAYLOAD_SHA256 if exp.check_approved_digests else None
+        )
+    if image_digest is None:
+        raise PrepareError(
+            "the image manifest declares no payload digest and none was supplied; an "
+            "extraction-log manifest must be validated against a known digest"
+        )
+    text_digest = text_facts.payload_sha256
+    if text_digest is None:
+        raise PrepareError("text manifest declares no payload digest")
     image_info = inspect(
         ArtifactSpec(
             path=paths["images"],
             expected_shape=(exp.image_count, exp.dim),
-            file_sha256=image_facts.payload_sha256,
+            file_sha256=image_digest,
             role="image",
         ),
         check_values=exp.check_values,
@@ -733,14 +946,15 @@ def prepare_p1(
         ArtifactSpec(
             path=paths["text_embeddings"],
             expected_shape=(exp.text_count, exp.dim),
-            file_sha256=text_facts.payload_sha256,
+            file_sha256=text_digest,
             role="text",
         ),
         check_values=exp.check_values,
     )
-    _check_declared_payload(image_facts.payload, image_info, role="image")
+    if image_facts.payload:
+        _check_declared_payload(image_facts.payload, image_info, role="image")
+        _check_payload_path(image_facts.payload, paths["images"], role="image", notes=notes)
     _check_declared_payload(text_facts.payload, text_info, role="text")
-    _check_payload_path(image_facts.payload, paths["images"], role="image", notes=notes)
     _check_payload_path(text_facts.payload, paths["text_embeddings"], role="text", notes=notes)
     if exp.check_approved_digests and (
         image_info.file_sha256.lower() != APPROVED_IMAGE_PAYLOAD_SHA256.lower()
@@ -762,6 +976,14 @@ def prepare_p1(
     if text_info.count != exp.text_count:
         raise PrepareError(f"text payload has {text_info.count} rows; P1 requires {exp.text_count}")
     records_digest = sha256_file(paths["records"])
+    if image_facts.extraction_log is not None:
+        validate_extraction_log(
+            image_facts.extraction_log,
+            image_info=image_info,
+            counts=alignment.counts(),
+            image_count=exp.image_count,
+            records_digest=records_digest,
+        )
     if exp.check_approved_digests and records_digest.lower() != APPROVED_RECORDS_SHA256.lower():
         raise PrepareError(
             f"records digest {records_digest[:12]}… != the §8.2 verified "
@@ -1007,8 +1229,14 @@ def _schemas_report(
         },
         "image_manifest": {
             "schema": image_facts.schema,
+            "style": image_facts.style,
             "payload_block": image_facts.payload_block,
             "checkpoint_block": image_facts.checkpoint_block,
+            "extraction_log": (
+                image_facts.extraction_log.report()
+                if image_facts.extraction_log is not None
+                else None
+            ),
             "producer": None,
             "verified": False,
         },
@@ -1026,9 +1254,10 @@ def _unresolved_items(
     items: list[str] = []
     if image_facts.schema is None:
         items.append(
-            "image manifest schema id absent: no producer for this payload exists in the "
-            "repository, so its structure is checked against the shapes the codebase writes "
-            "and its schema id cannot be verified"
+            "image manifest identity (shape: "
+            f"{image_facts.style}): the frozen artefact declares no schema id, so its producer "
+            "cannot be verified from the file — every fact it states is instead checked against "
+            "the payload, the records and the alignment"
         )
     items.append(
         "text payload digest: the approved plan records none (§8.2 pins only the image payload, "
