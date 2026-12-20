@@ -103,10 +103,10 @@ def test_extraction_rejects_unnormalised_or_short_rows() -> None:
 
 
 def test_token_stats_count_truncation_at_the_window() -> None:
-    """Lengths at or beyond the window are counted as truncated, and the histogram is complete."""
+    """Only lengths beyond the window are counted as truncated, and the histogram is complete."""
     stats = te.token_stats([3, 77, 78, 77], context=config.TEXT_CONTEXT_LEN)
     assert stats["n"] == 4
-    assert stats["n_truncated"] == 3
+    assert stats["n_truncated"] == 1
     assert stats["max_tokens"] == 78
     assert stats["histogram"][77] == 2
 

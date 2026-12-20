@@ -79,14 +79,18 @@ def read_train_texts(csv_path: Path, *, limit: int | None) -> list[tuple[str, st
 
 
 def load_encoder(checkpoint: Path, *, device: str):
-    """Load the RN50-CC12M checkpoint's text tower. Imports live here, not at module scope."""
+    """Load the RN50-CC12M checkpoint's text tower from safetensors."""
     import torch  # noqa: PLC0415
-
     import open_clip  # noqa: PLC0415
+    from safetensors.torch import load_file  # noqa: PLC0415
 
-    model, _, _ = open_clip.create_model_and_transforms(
-        "RN50", pretrained=str(checkpoint), device=device
+    model = open_clip.create_model(
+        "RN50", pretrained=None, device=device
     )
+
+    state_dict = load_file(str(checkpoint), device="cpu")
+    model.load_state_dict(state_dict, strict=True)
+
     model.eval()
     tokenizer = open_clip.get_tokenizer("RN50")
 
@@ -100,14 +104,9 @@ def load_encoder(checkpoint: Path, *, device: str):
 
 
 def token_lengths(tokenizer, texts) -> list[int]:
-    lengths = []
-    for text in texts:
-        ids = tokenizer([text])
-        try:
-            lengths.append(int(ids.shape[1] if hasattr(ids, "shape") else len(ids[0])))
-        except Exception:  # noqa: BLE001 - never guess a length
-            lengths.append(config.TEXT_CONTEXT_LEN)
-    return lengths
+    if not hasattr(tokenizer, "encode"):
+        raise TextExtractError("Tokenizer does not expose encode()")
+    return [len(tokenizer.encode(text)) + 2 for text in texts]
 
 
 def code_sha() -> str:

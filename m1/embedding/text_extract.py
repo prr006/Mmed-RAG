@@ -81,7 +81,7 @@ def token_stats(token_lengths: Sequence[int], *, context: int = config.TEXT_CONT
     histogram: dict[int, int] = {}
     for length in lengths:
         histogram[length] = histogram.get(length, 0) + 1
-    truncated = sum(1 for length in lengths if length >= context)
+    truncated = sum(1 for length in lengths if length > context)
     return {
         "n": len(lengths),
         "n_truncated": truncated,
