@@ -11,6 +11,30 @@ class SettingsError(RuntimeError):
     """A setting is present but unusable (bad URL, missing directory)."""
 
 
+#: Windows defaults matching the documented M1 layout on the operator's
+#: machine, so launching on that machine needs zero configuration.
+WINDOWS_DEFAULTS: dict[str, str] = {
+    "dataset_root": r"D:\data\FairVLMed",
+    "records_path": r"D:\data\FairVLMed\derived\RN50_CC12M_FP32\records.json",
+    "embeddings_path": r"D:\data\FairVLMed\derived\RN50_CC12M_FP32\embeddings.npy",
+    "p2_run_dir": r"runs\p2-full-20261220",
+    "p2_provenance": r"provenance\p2_provenance.json",
+    # P1 is optional: empty means "auto-discover under the artifact root".
+    "p1_run_dir": "",
+}
+
+#: Environment variable for each explorer knob (``demo_mode`` is boolean).
+EXPLORER_ENV: dict[str, str] = {
+    "dataset_root": "M1_APP_DATASET_ROOT",
+    "records_path": "M1_APP_RECORDS",
+    "embeddings_path": "M1_APP_EMBEDDINGS",
+    "p2_run_dir": "M1_APP_P2_RUN",
+    "p2_provenance": "M1_APP_P2_PROVENANCE",
+    "p1_run_dir": "M1_APP_P1_RUN",
+    "demo_mode": "M1_APP_DEMO",
+}
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     #: Result-history database. ``sqlite:///...`` works everywhere (the
@@ -24,6 +48,22 @@ class Settings:
     #: Bind address for `uvicorn app.api:create_app --factory`.
     host: str = "0.0.0.0"
     port: int = 8000
+
+    # --- Explorer (read-only viewer) knobs ------------------------------
+    #: Dataset root; record paths resolve inside it and nowhere else.
+    dataset_root: str = ""
+    #: ``records.json`` (the row → file map; row order is authoritative).
+    records_path: str = ""
+    #: Precomputed embeddings ``.npy`` — header-probed for the dashboard only.
+    embeddings_path: str = ""
+    #: P2 run directory holding ``rankings.jsonl`` + ``summary.json``.
+    p2_run_dir: str = ""
+    #: Frozen P2 provenance JSON (displayed verbatim, never modified).
+    p2_provenance: str = ""
+    #: Optional P1 run directory (``summary.json`` + ``report.md``).
+    p1_run_dir: str = ""
+    #: Synthetic-fixture banner flag (tests and the local demo only).
+    demo_mode: bool = False
 
     @property
     def is_postgres(self) -> bool:
@@ -39,9 +79,34 @@ class Settings:
             raise SettingsError(f"unusable artifact_root {self.artifact_root!r}")
         return path
 
+    def explorer_files(self) -> dict[str, str]:
+        """Effective explorer paths: environment → Windows default → empty."""
+        return {
+            "dataset_root": self.dataset_root or WINDOWS_DEFAULTS["dataset_root"],
+            "records_path": self.records_path or WINDOWS_DEFAULTS["records_path"],
+            "embeddings_path": self.embeddings_path or WINDOWS_DEFAULTS["embeddings_path"],
+            "p2_run_dir": self.p2_run_dir or WINDOWS_DEFAULTS["p2_run_dir"],
+            "p2_provenance": self.p2_provenance or WINDOWS_DEFAULTS["p2_provenance"],
+            "p1_run_dir": self.p1_run_dir,
+        }
+
+
+def _as_bool(name: str, raw: str) -> bool:
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    raise SettingsError(f"{name}={raw!r} is not a boolean (use 1/0, true/false)")
+
 
 def load_settings(env: dict[str, str] | None = None) -> Settings:
-    """Build settings from the environment; validate, never guess."""
+    """Build settings from the environment; validate, never guess.
+
+    Missing ``M1_APP_*`` variables fall back to the documented defaults
+    (Windows paths for the explorer knobs — see :data:`WINDOWS_DEFAULTS`),
+    so the operator's machine works without any configuration at all.
+    """
     source = os.environ if env is None else env
     defaults = Settings()                 # slots dataclass: no class-level defaults
     database_url = source.get("M1_APP_DATABASE_URL", defaults.database_url)
@@ -50,6 +115,18 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         raise SettingsError(
             f"M1_APP_DATABASE_URL must be sqlite:// or postgresql://, got {database_url!r}"
         )
-    settings = Settings(database_url=database_url, artifact_root=artifact_root)
+    explorer: dict[str, object] = {}
+    for field, default in WINDOWS_DEFAULTS.items():
+        explorer[field] = source.get(EXPLORER_ENV[field], default)
+    explorer["demo_mode"] = _as_bool(
+        EXPLORER_ENV["demo_mode"], source.get(EXPLORER_ENV["demo_mode"], "")
+    )
+    settings = Settings(
+        database_url=database_url,
+        artifact_root=artifact_root,
+        host=source.get("M1_APP_HOST", defaults.host),
+        port=int(source.get("M1_APP_PORT", str(defaults.port))),
+        **explorer,  # type: ignore[arg-type]
+    )
     settings.artifact_path()          # raises SettingsError on nonsense
     return settings

@@ -192,6 +192,28 @@ every scientific constant and may only be appended to: a diff there **is** a pro
 `datetime.UTC`, `StrEnum`), so this is a metadata inconsistency to resolve deliberately, not a bug
 to paper over. Treat **3.11 as the supported floor** until it is.
 
+## Browser application — Retrieval Explorer
+
+A read-only web UI over the frozen experiment: dashboard, retrieval explorer
+(test query → recorded top-5 neighbours), recorded P1/P2 evaluation with an
+AUROC consistency check, dataset explorer, and methodology page. Full guide:
+`docs/APP_GUIDE.md`.
+
+```powershell
+.venv-s4\Scripts\activate
+pip install "m1[app]"          # fastapi + uvicorn (already the app extra)
+$env:PYTHONUTF8 = "1"
+python -m app.server           # → http://127.0.0.1:8000
+```
+
+Paths default to the documented Windows layout (`D:\data\FairVLMed`,
+`runs\p2-full-20261220`, `provenance\p2_provenance.json`) and override via
+`M1_APP_*` environment variables — no source edits. The app never trains,
+embeds, ranks, or evaluates; it only reads recorded artifacts (verified
+byte-for-byte by the test suite) and refuses to display a metric that fails
+its consistency check. **Research demonstration only. Not intended for
+diagnosis, clinical decisions, or patient care.**
+
 ## Standing limitations
 
 * The experiment runner is a **workflow safeguard, not a security boundary** (R1). It enforces

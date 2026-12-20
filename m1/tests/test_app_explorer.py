@@ -1,0 +1,562 @@
+"""Explorer application tests — fixture data layer, API routes, frontend shell.
+
+GATE: G-APP (extends the application gate). Stdlib harness (no pytest).
+
+Covered acceptance points:
+* image decode + PNG encode from real (fixture) NPZ bytes;
+* records ↔ rankings ↔ labels mapping verified, wrong mappings refused;
+* query → ranking → corpus id → filename mapping checked end-to-end;
+* evaluation serves recorded files only and recomputes AUROC for consistency;
+* metadata hidden by default, shown only on explicit request;
+* path-restricted record paths, missing-file and invalid-input HTTP statuses;
+* frontend shell ships the disclaimer and all five views;
+* frozen fixture bytes are never modified by any read path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import importlib.util
+import json
+import shutil
+import struct
+import tempfile
+import zipfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from app.demo import build_fixture, _npy_bytes
+from app.explorer import (
+    DISCLAIMER,
+    ExplorerInvalid,
+    ExplorerNotFound,
+    ExplorerService,
+    ExplorerUnavailable,
+)
+from app.png import decode_png_size, encode_grayscale_png, thumbnail_png
+from app.settings import Settings, WINDOWS_DEFAULTS, load_settings, SettingsError
+
+GATE = "G-APP"
+
+_HAS_FASTAPI = importlib.util.find_spec("fastapi") is not None
+
+_FIXTURE: Path | None = None
+
+
+def _raises(exc_type, fn, *, match: str | None = None):
+    try:
+        fn()
+    except exc_type as exc:
+        if match is not None:
+            assert match in str(exc), f"expected {match!r} in: {exc}"
+        return exc
+    raise AssertionError(f"{exc_type.__name__} was not raised")
+
+
+def _fixture() -> Path:
+    """Shared read-only fixture (built once, 40 records)."""
+    global _FIXTURE
+    if _FIXTURE is None:
+        dest = Path(tempfile.mkdtemp(prefix="m1-app-fx-")) / "demo"
+        build_fixture(dest, records=40, seed=7)
+        _FIXTURE = dest
+    return _FIXTURE
+
+
+def _copy_fixture() -> Path:
+    dest = Path(tempfile.mkdtemp(prefix="m1-app-fxcopy-")) / "demo"
+    shutil.copytree(_fixture(), dest)
+    return dest
+
+
+def _service(root: Path, **overrides) -> ExplorerService:
+    kwargs: dict = dict(
+        dataset_root=str(root),
+        records_path=str(root / "records.json"),
+        embeddings_path=str(root / "no-such-embeddings.npy"),
+        p2_run_dir=str(root / "p2-run"),
+        p2_provenance=str(root.parent / "provenance" / "p2_provenance.json"),
+        demo_mode=True,
+    )
+    kwargs.update(overrides)
+    return ExplorerService(Settings(**kwargs))
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+def test_settings_explorer_defaults_and_overrides() -> None:
+    settings = load_settings(env={})
+    assert settings.dataset_root == WINDOWS_DEFAULTS["dataset_root"]
+    assert settings.records_path.endswith("records.json")
+    assert settings.p2_run_dir.endswith("p2-full-20261220")
+    assert settings.demo_mode is False
+    custom = load_settings(
+        env={
+            "M1_APP_DATASET_ROOT": "/data/ds",
+            "M1_APP_P2_RUN": "/data/runs/p2",
+            "M1_APP_DEMO": "1",
+        }
+    )
+    assert custom.dataset_root == "/data/ds"
+    assert custom.p2_run_dir == "/data/runs/p2"
+    assert custom.demo_mode is True
+    _raises(SettingsError, match="not a boolean",
+            fn=lambda: load_settings(env={"M1_APP_DEMO": "banana"}))
+    files = custom.explorer_files()
+    assert files["dataset_root"] == "/data/ds"
+    assert files["p2_run_dir"] == "/data/runs/p2"
+
+
+# --------------------------------------------------------------------------- #
+# image decoding + PNG encoding
+# --------------------------------------------------------------------------- #
+def test_npz_image_decode_matches_written_pixels() -> None:
+    pixels = bytes((i * 7 + 3) % 256 for i in range(664 * 512))
+    with tempfile.TemporaryDirectory(prefix="m1-app-img-") as tmp:
+        path = Path(tmp) / "x.npz"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("slo_fundus.npy", _npy_bytes("|u1", (512, 664), pixels))
+            zf.writestr("age.npy", _npy_bytes("<i8", (), struct.pack("<q", 61)))
+        from app.npz_image import read_image_member, read_numeric_member
+
+        width, height, got = read_image_member(path, "slo_fundus")
+        assert (width, height) == (664, 512)
+        assert got == pixels
+        assert read_numeric_member(path, "age") == (61,)
+
+
+def test_npz_image_refuses_wrong_shapes_and_dtypes() -> None:
+    from app.npz_image import ImageReadError, read_image_member
+
+    header = "{'descr': '|u1', 'shape': (4, 4), 'fortran_order': True}"
+    pad = (64 - (10 + len(header) + 1) % 64) % 64
+    header_b = (header + " " * pad + "\n").encode("latin1")
+    fortran = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header_b)) + header_b + bytes(16)
+
+    with tempfile.TemporaryDirectory(prefix="m1-app-img2-") as tmp:
+        path = Path(tmp) / "x.npz"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("f8.npy", _npy_bytes("<f8", (4, 4), bytes(256)))
+            zf.writestr("cube.npy", _npy_bytes("|u1", (4, 4, 4), bytes(64)))
+            zf.writestr("fort.npy", fortran)
+
+        _raises(ImageReadError, match="not uint8", fn=lambda: read_image_member(path, "f8"))
+        _raises(ImageReadError, match="not a 2-D image", fn=lambda: read_image_member(path, "cube"))
+        _raises(ImageReadError, match="fortran_order", fn=lambda: read_image_member(path, "fort"))
+        _raises(ImageReadError, match="no member", fn=lambda: read_image_member(path, "absent"))
+
+
+def test_png_roundtrip_and_thumbnail() -> None:
+    import zlib
+
+    pixels = bytes((i * 3) % 256 for i in range(8 * 4))
+    png = encode_grayscale_png(8, 4, pixels)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert decode_png_size(png) == (8, 4)
+    # walk chunks: IHDR, IDAT, IEND with valid CRCs
+    offset, idat = 8, b""
+    while offset < len(png):
+        (length,) = struct.unpack(">I", png[offset:offset + 4])
+        kind = png[offset + 4:offset + 8]
+        payload = png[offset + 8:offset + 8 + length]
+        (crc,) = struct.unpack(">I", png[offset + 8 + length:offset + 12 + length])
+        assert crc == zlib.crc32(kind + payload) & 0xFFFFFFFF, f"bad CRC for {kind}"
+        if kind == b"IDAT":
+            idat += payload
+        offset += 12 + length
+    raw = zlib.decompress(idat)
+    assert len(raw) == 4 * (8 + 1)
+    rows = [raw[i * 9 + 1:(i + 1) * 9] for i in range(4)]
+    assert b"".join(rows) == pixels
+    assert all(raw[i * 9] == 0 for i in range(4))  # filter byte None
+    thumb = thumbnail_png(664, 512, bytes(664 * 512))
+    assert decode_png_size(thumb) == (332, 256)
+    _raises(ValueError, match="pixel buffer", fn=lambda: encode_grayscale_png(3, 3, bytes(5)))
+
+
+# --------------------------------------------------------------------------- #
+# fixture integrity + mapping
+# --------------------------------------------------------------------------- #
+def test_fixture_mapping_records_rankings_labels() -> None:
+    root = _fixture()
+    records = json.loads((root / "records.json").read_text())
+    assert len(records) == 40
+    splits = [r["split"] for r in records]
+    assert splits.count("Training") == 28
+    assert splits.count("Validation") == 4
+    assert splits.count("Test") == 8
+
+    test_rows = {i for i, r in enumerate(records) if r["split"] == "Test"}
+    train_rows = {i for i, r in enumerate(records) if r["split"] == "Training"}
+    lines = [
+        json.loads(line)
+        for line in (root / "p2-run" / "rankings.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert lines, "fixture rankings must not be empty"
+    by_q: dict[int, list[float]] = {}
+    for row in lines:
+        assert row["q"] in test_rows, f"query {row['q']} not a test row"
+        assert row["r"] in train_rows, f"neighbour {row['r']} not a training row"
+        by_q.setdefault(row["q"], []).append(float(row["score"]))
+    assert set(by_q) == test_rows, "every test query must have a ranking"
+    for scores in by_q.values():
+        assert len(scores) == 15
+        assert all(scores[i] >= scores[i + 1] for i in range(len(scores) - 1))
+
+    # labels agree with the NPZ glaucoma members for a sample
+    from app.npz_image import read_numeric_member
+
+    corpus = json.loads((root / "p2-run" / "corpus_labels.json").read_text())
+    for filename in sorted(corpus)[:5]:
+        entry = next(r for r in records if r["filename"] == filename)
+        (value,) = read_numeric_member(root / entry["path"], "glaucoma")
+        assert value == corpus[filename]
+
+
+def test_service_query_ranking_mapping_end_to_end() -> None:
+    svc = _service(_fixture())
+    listing = svc.list_queries(limit=200)
+    assert listing["total"] == 8
+    first = listing["items"][0]
+    assert first["ranked"] is True
+
+    detail = svc.query_detail(first["row"])
+    assert detail["filename"] == first["filename"]
+    assert detail["split"] == "Test"
+
+    ranking = svc.ranking(first["row"], k=5)
+    assert ranking["stored"] == 15
+    assert len(ranking["neighbors"]) == 5
+    scores = [n["score"] for n in ranking["neighbors"]]
+    assert scores == sorted(scores, reverse=True)
+    records = json.loads((_fixture() / "records.json").read_text())
+    for n in ranking["neighbors"]:
+        assert records[n["id"]]["filename"] == n["filename"], "id→filename mapping broken"
+        assert n["split"] == "Training"
+        assert abs(n["score"] - float(n["score_text"])) < 1e-12
+        assert n["thumb_url"] == f"/api/images/{n['id']}?size=thumb"
+
+    # search + windowing stay consistent with the full list
+    page1 = svc.list_queries(offset=0, limit=3)
+    page2 = svc.list_queries(offset=3, limit=3)
+    assert [i["row"] for i in page1["items"] + page2["items"]] == [
+        i["row"] for i in listing["items"][:6]
+    ]
+    hits = svc.list_queries(search="0003")
+    assert hits["total"] == 8 and all("0003" in i["filename"] for i in hits["items"])
+    assert svc.list_queries(search="no-such-file")["total"] == 0
+
+
+def test_service_rejects_invalid_rows_and_params() -> None:
+    svc = _service(_fixture())
+    _raises(ExplorerNotFound, match="no record for row", fn=lambda: svc.record(9999))
+    _raises(ExplorerNotFound, match="Training record", fn=lambda: svc.query_detail(0))
+    _raises(ExplorerInvalid, match="k must be 1..15", fn=lambda: svc.ranking(32, k=0))
+    _raises(ExplorerInvalid, match="limit must be", fn=lambda: svc.list_queries(limit=0))
+    _raises(ExplorerInvalid, match="size must be", fn=lambda: svc.image_png(32, size="huge"))
+
+    # missing image file → 404-class refusal (delete after records are cached)
+    root = _copy_fixture()
+    svc2 = _service(root)
+    svc2.list_queries(limit=1)          # warm records
+    victim = json.loads((root / "records.json").read_text())[0]
+    (root / victim["path"]).unlink()
+    _raises(ExplorerNotFound, match="missing", fn=lambda: svc2.image_png(0))
+
+
+def test_path_traversal_is_refused() -> None:
+    root = _copy_fixture()
+    records = json.loads((root / "records.json").read_text())
+    records[0]["path"] = "../outside.npz"
+    (root / "records.json").write_text(json.dumps(records))
+    _raises(ExplorerUnavailable, match="outside the dataset root",
+            fn=lambda: _service(root).list_queries(limit=1))
+
+
+def test_wrong_rankings_mapping_is_refused() -> None:
+    root = _copy_fixture()
+    rankings = root / "p2-run" / "rankings.jsonl"
+    bad = rankings.read_text().splitlines()
+    bad[0] = json.dumps({"q": 0, "r": 0, "score": "0.5"})  # q=0 is training, not test
+    rankings.write_text("\n".join(bad) + "\n")
+    svc = _service(root)
+    _raises(ExplorerUnavailable, match="not a held-out",
+            fn=lambda: svc.list_queries(limit=1))
+
+    # neighbour outside the training split
+    root2 = _copy_fixture()
+    rankings2 = root2 / "p2-run" / "rankings.jsonl"
+    bad2 = rankings2.read_text().splitlines()
+    bad2[0] = json.dumps({"q": 32, "r": 32, "score": "0.5"})
+    rankings2.write_text("\n".join(bad2) + "\n")
+    _raises(ExplorerUnavailable, match="not a training row",
+            fn=lambda: _service(root2).list_queries(limit=1))
+
+
+def test_metric_consistency_mismatch_is_refused() -> None:
+    root = _copy_fixture()
+    summary_path = root / "p2-run" / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    summary["auroc"] = 0.999999          # lies about the frozen run
+    summary_path.write_text(json.dumps(summary))
+    svc = _service(root)
+    _raises(ExplorerUnavailable, match="consistency check failed",
+            fn=lambda: svc.evaluation())
+
+
+def test_label_file_mismatch_is_refused() -> None:
+    root = _copy_fixture()
+    labels_path = root / "p2-run" / "test_labels.json"
+    labels = json.loads(labels_path.read_text())
+    labels["ghost.npz"] = 1              # filename not in records.json
+    labels_path.write_text(json.dumps(labels))
+    _raises(ExplorerUnavailable, match="not in records.json",
+            fn=lambda: _service(root).evaluation())
+
+
+def test_dashboard_and_evaluation_shapes() -> None:
+    svc = _service(_fixture())
+    dash = svc.dashboard()
+    assert dash["disclaimer"] == DISCLAIMER
+    assert dash["demo"] is True
+    assert dash["dataset"]["records_total"] == 40
+    assert dash["embeddings"]["model"].startswith("RN50-CC12M")
+    assert dash["embeddings"]["precision"] == "FP32"
+    assert dash["retrieval"]["backend"] == "numpy"
+    assert dash["retrieval"]["frozen"] is True
+    assert dash["p2"]["present"] is True and dash["p2"]["backend"] == "numpy"
+    assert 0.0 <= dash["p2"]["auroc"] <= 1.0
+    assert dash["p1"]["present"] is False
+    assert dash["limitations"] and len(dash["limitations"]) >= 3
+
+    ev = svc.evaluation()
+    p2 = ev["p2"]
+    assert p2["present"] is True
+    assert p2["n_queries"] == 8
+    assert p2["backend"] == "numpy"
+    assert p2["consistency"]["performed"] is True and p2["consistency"]["ok"] is True
+    assert p2["consistency"]["abs_diff"] <= 1e-12
+    assert "SYNTHETIC FIXTURE" in p2["report_md"]
+    assert p2["provenance"]["fixture"] is True
+    assert ev["p1"]["present"] is False
+
+    stats = svc.dataset_stats()
+    assert stats["records_total"] == 40
+    assert stats["label_distribution"]["Training"]["labeled"] == 28
+    assert "note" in stats["label_distribution"]["Validation"]
+
+
+def test_metadata_is_hidden_by_default() -> None:
+    svc = _service(_fixture())
+    quiet = svc.query_detail(32)
+    assert "metadata" not in quiet and "glaucoma_label" not in quiet
+    loud = svc.query_detail(32, meta=True)
+    assert set(loud["metadata"]) == {
+        "age", "gender", "race", "ethnicity", "language", "marital_status",
+    }
+    assert loud["glaucoma_label"] in (0, 1)
+    rec_quiet = svc.record_detail(18)
+    assert "metadata" not in rec_quiet
+    rec_loud = svc.record_detail(18, meta=True)
+    assert rec_loud["metadata"]["age"] is not None
+
+
+def test_reads_never_modify_frozen_fixture() -> None:
+    root = _fixture()
+
+    def snapshot() -> dict[str, str]:
+        out = {}
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                out[str(path.relative_to(root))] = hashlib.sha256(
+                    path.read_bytes()
+                ).hexdigest()
+        for path in sorted((root.parent / "provenance").rglob("*")):
+            if path.is_file():
+                out[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return out
+
+    before = snapshot()
+    svc = _service(root)
+    svc.dashboard()
+    svc.evaluation()
+    svc.list_queries(limit=200)
+    svc.ranking(32, k=5)
+    svc.image_png(32, size="full")
+    svc.image_png(32, size="thumb")
+    svc.dataset_items(split="test")
+    svc.dataset_stats()
+    assert snapshot() == before, "a read path modified fixture bytes"
+
+
+def test_embeddings_header_cross_check() -> None:
+    root = _copy_fixture()
+    # (40, 8) matches the 40 records → load succeeds and dashboard sees it
+    (root / "emb.npy").write_bytes(_npy_bytes("<f4", (40, 8), bytes(40 * 8 * 4)))
+    svc = _service(root, embeddings_path=str(root / "emb.npy"))
+    dash = svc.dashboard()
+    assert dash["embeddings"]["present"] is True
+    assert dash["embeddings"]["shape"] == [40, 8]
+
+    # (10000, 1024) mismatches → refuse rather than serve an unverified mapping
+    root2 = _copy_fixture()
+    (root2 / "emb.npy").write_bytes(
+        _npy_bytes("<f4", (10000, 1024), b"")
+    )
+    svc2 = _service(root2, embeddings_path=str(root2 / "emb.npy"))
+    _raises(ExplorerUnavailable, match="refusing to serve an unverified",
+            fn=lambda: svc2.list_queries(limit=1))
+
+
+# --------------------------------------------------------------------------- #
+# HTTP surface (FastAPI optional)
+# --------------------------------------------------------------------------- #
+def _asgi_get(app, url: str) -> tuple[int, dict, bytes]:
+    parts = urlsplit(url)
+    scope = {
+        "type": "http",
+        # spec >= 2.4: FileResponse/StaticFiles stream directly instead of
+        # waiting for an http.disconnect our minimal receive() never sends.
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": parts.path,
+        "raw_path": parts.path.encode("utf-8"),
+        "query_string": parts.query.encode("utf-8"),
+        "root_path": "",
+        "headers": [(b"host", b"testserver")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    headers = {k.decode().lower(): v.decode() for k, v in start["headers"]}
+    body = b"".join(
+        m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+    )
+    return start["status"], headers, body
+
+
+def _server_app(root: Path):
+    import os
+
+    from app import server
+
+    env = {
+        "M1_APP_DATASET_ROOT": str(root),
+        "M1_APP_RECORDS": str(root / "records.json"),
+        "M1_APP_EMBEDDINGS": str(root / "no-embeddings.npy"),
+        "M1_APP_P2_RUN": str(root / "p2-run"),
+        "M1_APP_P2_PROVENANCE": str(root.parent / "provenance" / "p2_provenance.json"),
+        "M1_APP_DEMO": "1",
+    }
+    saved = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        return server.create_app()
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def test_http_endpoints_and_errors() -> None:
+    if not _HAS_FASTAPI:
+        print("fastapi not installed — HTTP route tests skipped")
+        return
+    app = _server_app(_fixture())
+
+    status, headers, body = _asgi_get(app, "/api/health")
+    assert status == 200
+    health = json.loads(body)
+    assert health["ok"] is True and health["records"] == 40
+    assert health["disclaimer"] == DISCLAIMER
+
+    status, _, body = _asgi_get(app, "/api/dashboard")
+    assert status == 200 and json.loads(body)["p2"]["auroc"] >= 0.0
+
+    status, _, body = _asgi_get(app, "/api/queries?limit=3")
+    assert status == 200 and json.loads(body)["total"] == 8
+
+    status, _, body = _asgi_get(app, "/api/queries/32/ranking?k=5")
+    assert status == 200 and len(json.loads(body)["neighbors"]) == 5
+
+    status, _, body = _asgi_get(app, "/api/records/18?meta=1")
+    assert status == 200 and "metadata" in json.loads(body)
+
+    status, _, body = _asgi_get(app, "/api/evaluation")
+    assert status == 200 and json.loads(body)["p2"]["consistency"]["ok"] is True
+
+    status, _, body = _asgi_get(app, "/api/dataset/stats")
+    assert status == 200 and json.loads(body)["records_total"] == 40
+
+    # images: real PNG bytes with the right content type
+    status, headers, body = _asgi_get(app, "/api/images/32?size=full")
+    assert status == 200
+    assert headers["content-type"] == "image/png"
+    assert body.startswith(b"\x89PNG\r\n\x1a\n")
+    assert decode_png_size(body) == (664, 512)
+    status, _, thumb = _asgi_get(app, "/api/images/32?size=thumb")
+    assert status == 200 and decode_png_size(thumb) == (332, 256)
+
+    # error statuses
+    status, _, body = _asgi_get(app, "/api/queries/99999")
+    assert status == 404 and "no record" in json.loads(body)["detail"]
+    status, _, body = _asgi_get(app, "/api/queries/0")
+    assert status == 404 and "Training" in json.loads(body)["detail"]
+    status, _, body = _asgi_get(app, "/api/images/99999")
+    assert status == 404
+    status, _, body = _asgi_get(app, "/api/queries/32/ranking?k=99")
+    assert status == 400 and "k must be" in json.loads(body)["detail"]
+    status, _, body = _asgi_get(app, "/api/queries/abc")
+    assert status == 422
+    status, _, body = _asgi_get(app, "/api/dataset?split=bogus")
+    assert status == 400 and "split must be" in json.loads(body)["detail"]
+    status, _, body = _asgi_get(app, "/api/records/32?meta=maybe")
+    assert status == 400 and "meta must be" in json.loads(body)["detail"]
+
+
+def test_frontend_shell_and_static_assets() -> None:
+    static = Path(__file__).resolve().parents[2] / "app" / "static"
+    index = (static / "index.html").read_text(encoding="utf-8")
+    js = (static / "app.js").read_text(encoding="utf-8")
+    css = (static / "styles.css").read_text(encoding="utf-8")
+
+    # the disclaimer must be visible on the shell itself
+    assert "Research demonstration only. Not intended for diagnosis" in index
+    for view in ("dashboard", "explorer", "evaluation", "dataset", "about"):
+        assert f'data-nav="{view}"' in index, f"nav entry {view} missing"
+        assert f"render{view.capitalize()}" in js, f"view function {view} missing"
+    # key API contracts the frontend relies on
+    for path in ("/api/health", "/api/dashboard", "/api/queries",
+                 "/ranking", "/api/images/", "/api/evaluation",
+                 "/api/dataset", "/api/records/"):
+        assert path in js, f"frontend never calls {path}"
+    assert "diagnostic accuracy" in js
+    assert len(css) > 4000 and ":root" in css and "@media" in css
+
+    if not _HAS_FASTAPI:
+        print("fastapi not installed — static HTTP tests skipped")
+        return
+    app = _server_app(_fixture())
+    status, headers, body = _asgi_get(app, "/")
+    assert status == 200 and headers["content-type"].startswith("text/html")
+    assert b"Research demonstration only" in body
+    status, headers, body = _asgi_get(app, "/static/app.js")
+    assert status == 200 and b"renderExplorer" in body
+    status, _, _ = _asgi_get(app, "/static/styles.css")
+    assert status == 200

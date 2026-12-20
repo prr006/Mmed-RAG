@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>MMed-RAG · Retrieval Explorer</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230e7490'/%3E%3Ctext x='16' y='22' font-size='15' font-family='Segoe UI,sans-serif' font-weight='700' fill='white' text-anchor='middle'%3EMR%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="disclaimer-bar" role="note">
+    <strong>Research demonstration only.</strong>
+    Not intended for diagnosis, clinical decisions, or patient care.
+  </div>
+
+  <div class="shell">
+    <nav class="sidebar" aria-label="Primary">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">MR</span>
+        <span class="brand-text">
+          <strong>MMed-RAG</strong>
+          <span>Retrieval Explorer</span>
+        </span>
+      </div>
+      <ul class="nav-list">
+        <li><a href="#/dashboard" data-nav="dashboard">Dashboard</a></li>
+        <li><a href="#/explorer" data-nav="explorer">Retrieval Explorer</a></li>
+        <li><a href="#/evaluation" data-nav="evaluation">Evaluation</a></li>
+        <li><a href="#/dataset" data-nav="dataset">Dataset</a></li>
+        <li><a href="#/about" data-nav="about">About &amp; Methodology</a></li>
+      </ul>
+      <p class="nav-foot">Read-only viewer · frozen P1/P2 artifacts · nothing is recomputed</p>
+    </nav>
+
+    <main id="main" tabindex="-1">
+      <div id="demo-banner" hidden></div>
+      <div id="view-root"></div>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p><strong>Research demonstration only. Not intended for diagnosis, clinical decisions, or patient care.</strong></p>
+    <p>Retrieval label-transfer is a research proxy — it is not clinical diagnosis. Dataset: FairVLMed, CC&nbsp;BY-NC-ND&nbsp;4.0 — local research use only, no redistribution.</p>
+  </footer>
+
+  <div id="modal-root"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
