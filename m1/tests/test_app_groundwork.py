@@ -7,18 +7,20 @@ by name instead of crashing the gates.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
+import sys
+import types
 from pathlib import Path
 
 from app.artifacts import ArtifactError, ArtifactStore
-from app.db import StoreError, open_store, SqliteResultStore
+from app.db import PostgresResultStore, StoreError, open_store, SqliteResultStore
 from app.settings import Settings, SettingsError, load_settings
 
 GATE = "G-APP"
 
 _HAS_FASTAPI = importlib.util.find_spec("fastapi") is not None
-_HAS_PSYCOPG = importlib.util.find_spec("psycopg") is not None
 
 
 def _raises(exc_type, fn, *, match: str | None = None):
@@ -29,6 +31,59 @@ def _raises(exc_type, fn, *, match: str | None = None):
             assert match in str(exc), f"expected {match!r} in: {exc}"
         return exc
     raise AssertionError(f"{exc_type.__name__} was not raised")
+
+
+@contextlib.contextmanager
+def _psycopg_as(module: types.ModuleType | None):
+    """Install ``module`` as ``psycopg`` (or block it with ``None``), then restore.
+
+    ``app.db`` imports psycopg lazily inside ``connect()``, so the
+    ``sys.modules`` entry *is* the driver surface: a fake module exercises the
+    driver-present paths with no server, no credentials and no network, and
+    ``None`` exercises the driver-absent path (``import psycopg`` raises
+    ``ImportError``) whatever is actually installed on this machine. The real
+    entry — present or absent — is restored verbatim on exit.
+    """
+    _missing = object()
+    saved = sys.modules.get("psycopg", _missing)
+    sys.modules["psycopg"] = module  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        if saved is _missing:
+            sys.modules.pop("psycopg", None)
+        else:
+            sys.modules["psycopg"] = saved  # type: ignore[assignment]
+
+
+class _FakeCursor:
+    """Minimal cursor: records every executed statement on its connection."""
+
+    def __init__(self, connection: "_FakeConnection") -> None:
+        self._connection = connection
+
+    def __enter__(self) -> "_FakeCursor":
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
+
+    def execute(self, sql: str) -> None:
+        self._connection.executed.append(sql)
+
+
+class _FakeConnection:
+    """Minimal psycopg connection: ``cursor()`` + ``commit()``, nothing else."""
+
+    def __init__(self) -> None:
+        self.executed: list[str] = []
+        self.commits = 0
+
+    def cursor(self) -> _FakeCursor:
+        return _FakeCursor(self)
+
+    def commit(self) -> None:
+        self.commits += 1
 
 
 # --------------------------------------------------------------------------- #
@@ -131,12 +186,75 @@ def test_open_store_refuses_unknown_schemes_and_absent_drivers() -> None:
     store.close()
     _raises(StoreError, match="unsupported database URL",
             fn=lambda: open_store("redis://cache"))
-    if not _HAS_PSYCOPG:
-        _raises(StoreError, match="psycopg",
-                fn=lambda: open_store("postgresql://user:pw@localhost/prod"))
-    else:  # pragma: no cover - only when the optional driver is installed
-        _raises(StoreError, match="live connection",
-                fn=lambda: open_store("postgresql://user:pw@localhost/prod").list())
+    _raises(StoreError, match="not a postgres URL",
+            fn=lambda: PostgresResultStore("sqlite:///runs.db"))
+
+    # PostgreSQL paths are exercised against a fake driver in every
+    # environment — never against a real server. The old version branched on
+    # whether psycopg was installed and, when it was, called
+    # ``open_store("postgresql://user:pw@localhost/prod")`` for real:
+    # ``open_store`` connects eagerly, so the outcome (and therefore this
+    # test) depended on whether a server happened to be listening on
+    # localhost, and on its credentials — password-authentication failures
+    # surfaced as ``cannot connect to …``, not the expected refusal.
+    url = "postgresql://user:pw@localhost/prod"
+    real_entry = sys.modules.get("psycopg", None)
+
+    # driver absent (simulated): named refusal, via open_store and directly
+    with _psycopg_as(None):
+        _raises(StoreError, match="needs the `psycopg` package",
+                fn=lambda: open_store(url))
+        _raises(StoreError, match="needs the `psycopg` package",
+                fn=lambda: PostgresResultStore(url).connect())
+
+    # driver present, server refuses (simulated auth failure): the raw driver
+    # error is wrapped in a named StoreError, the password never echoed
+    calls: list[str] = []
+
+    class SimulatedAuthError(Exception):
+        pass
+
+    refusing = types.ModuleType("psycopg")
+
+    def refusing_connect(seen_url: str) -> None:
+        calls.append(seen_url)
+        raise SimulatedAuthError("synthetic password authentication failure")
+
+    refusing.connect = refusing_connect  # type: ignore[attr-defined]
+    with _psycopg_as(refusing):
+        exc = _raises(StoreError, match="cannot connect to localhost/prod",
+                      fn=lambda: open_store(url))
+        assert "pw" not in str(exc)
+    assert calls == [url]
+
+    # driver present, connection succeeds (against the fake): the PG schema
+    # runs exactly once with the ``now()`` default and one commit, and the
+    # not-yet-implemented CRUD surface refuses by name
+    connection = _FakeConnection()
+    succeeding = types.ModuleType("psycopg")
+
+    def succeeding_connect(seen_url: str) -> _FakeConnection:
+        calls.append(seen_url)
+        return connection
+
+    succeeding.connect = succeeding_connect  # type: ignore[attr-defined]
+    with _psycopg_as(succeeding):
+        pg_store = open_store(url)
+        assert isinstance(pg_store, PostgresResultStore)
+        _raises(StoreError, match="live connection", fn=lambda: pg_store.list())
+        _raises(StoreError, match="live connection", fn=lambda: pg_store.get("r1"))
+        _raises(
+            StoreError, match="live connection",
+            fn=lambda: pg_store.record("r1", track="P1", stage="score", summary={}),
+        )
+    assert calls == [url, url]
+    assert connection.commits == 1
+    assert len(connection.executed) == 1
+    assert "now()" in connection.executed[0]
+    assert "datetime('now')" not in connection.executed[0]
+
+    # the driver's real ``sys.modules`` entry (installed or not) is untouched
+    assert sys.modules.get("psycopg", None) is real_entry
 
 
 # --------------------------------------------------------------------------- #

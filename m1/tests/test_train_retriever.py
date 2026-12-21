@@ -14,6 +14,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -22,6 +23,27 @@ from m1.tests.s4_fixtures import records_rows
 from tools.train_retriever import AUTHORIZE_PHRASE, main
 
 GATE = "G-TRAIN"
+
+
+@contextlib.contextmanager
+def _module_blocked(name: str):
+    """Make ``name`` behave exactly as if it were not installed, then restore.
+
+    Same ``sys.modules[name] = None`` idiom as the suite's numpy blocker:
+    ``import`` raises ``ImportError`` and ``find_spec`` reports ``None``.
+    Used to simulate a missing training stack deterministically — on a
+    machine *with* torch the execute path must still refuse before any
+    trainer is constructed (actually training inside the gate suite would
+    be the failure this guards against).
+    """
+    saved = {n: sys.modules.pop(n) for n in list(sys.modules)
+             if n == name or n.startswith(name + ".")}
+    sys.modules[name] = None  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        sys.modules.pop(name, None)
+        sys.modules.update(saved)
 
 
 def _run(argv: list[str]) -> tuple[int, str, str]:
@@ -147,13 +169,17 @@ def test_execute_refuses_a_base_checkpoint_with_the_wrong_digest() -> None:
 
 
 def test_execute_names_the_missing_training_stack() -> None:
-    if importlib.util.find_spec("torch") is not None:  # pragma: no cover
-        return
+    # Simulated absence, deterministic on every machine: bare interpreters,
+    # partial stacks and full S3 stacks all take the same named-refusal path
+    # here, and execute can never reach trainer construction in the suite.
+    # (The previous version returned early whenever torch was installed,
+    # silently testing nothing on exactly those machines.)
     root = Path(tempfile.mkdtemp(prefix="m1-tr-cli-"))
     spec_path = _fixture(root)
-    code, _out, err = _run(
-        ["--spec", str(spec_path), "--execute", "--authorize", AUTHORIZE_PHRASE]
-    )
+    with _module_blocked("torch"):
+        code, _out, err = _run(
+            ["--spec", str(spec_path), "--execute", "--authorize", AUTHORIZE_PHRASE]
+        )
     assert code == 2
     assert "nothing was trained" in err and "torch" in err
 

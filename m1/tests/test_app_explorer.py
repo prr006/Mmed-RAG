@@ -16,9 +16,11 @@ Covered acceptance points:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import struct
 import tempfile
@@ -661,9 +663,31 @@ def _asgi_get(app, url: str) -> tuple[int, dict, bytes]:
     return start["status"], headers, body
 
 
-def _server_app(root: Path):
-    import os
+@contextlib.contextmanager
+def _isolated_app_env(env: dict[str, str]):
+    """Yield with *exactly* ``env`` as the ``M1_APP_*`` environment.
 
+    ``server.create_app`` reads the real environment via ``load_settings()``,
+    so every other ``M1_APP_*`` variable in the operator's shell would
+    otherwise leak into the fixture app — e.g. a production
+    ``M1_APP_DATABASE_URL=postgresql://…`` makes the test attempt a real
+    PostgreSQL connection, and a stray ``M1_APP_PORT`` crashes settings
+    parsing. All ``M1_APP_*`` keys are removed first; the original
+    environment is restored verbatim on exit.
+    """
+    saved = {k: v for k, v in os.environ.items() if k.startswith("M1_APP_")}
+    for key in saved:
+        del os.environ[key]
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        for key in [k for k in os.environ if k.startswith("M1_APP_")]:
+            del os.environ[key]
+        os.environ.update(saved)
+
+
+def _server_app(root: Path):
     from app import server
 
     env = {
@@ -674,16 +698,8 @@ def _server_app(root: Path):
         "M1_APP_P2_PROVENANCE": str(root.parent / "provenance" / "p2_provenance.json"),
         "M1_APP_DEMO": "1",
     }
-    saved = {k: os.environ.get(k) for k in env}
-    os.environ.update(env)
-    try:
+    with _isolated_app_env(env):
         return server.create_app()
-    finally:
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
 
 
 def test_http_endpoints_and_errors() -> None:
@@ -740,6 +756,51 @@ def test_http_endpoints_and_errors() -> None:
     assert status == 400 and "split must be" in json.loads(body)["detail"]
     status, _, body = _asgi_get(app, "/api/records/32?meta=maybe")
     assert status == 400 and "meta must be" in json.loads(body)["detail"]
+
+
+def test_server_app_ignores_operator_app_env() -> None:
+    """Regression: ``_server_app`` inherited every other ``M1_APP_*`` variable.
+
+    On an operator machine the launch environment documented in
+    ``docs/APP_GUIDE.md`` (``M1_APP_DATABASE_URL=postgresql://…``, a custom
+    port/dataset) leaked through ``load_settings()`` into the fixture app:
+    the database URL made ``create_app`` attempt a real PostgreSQL
+    connection, an unparsable ``M1_APP_PORT`` crashed settings loading, and
+    an unknown ``M1_APP_DATASET`` refused the explorer service. The fixture
+    app must now run with exactly its own environment on every machine —
+    with FastAPI installed it builds on the in-memory store; without it, it
+    raises the named ``m1[app]`` refusal (never a store/connection error).
+    """
+    from app.api import AppUnavailableError
+    from app.db import SqliteResultStore
+
+    hostile = {
+        "M1_APP_DATABASE_URL": "postgresql://user:pw@localhost/prod",
+        "M1_APP_PORT": "banana",
+        "M1_APP_DATASET": "no-such-dataset",
+        "M1_APP_HOST": "192.0.2.1",
+        "M1_APP_ARTIFACT_ROOT": "/nonexistent-artifacts",
+    }
+    saved = {k: os.environ.get(k) for k in hostile}
+    os.environ.update(hostile)
+    try:
+        try:
+            app = _server_app(_fixture())
+        except AppUnavailableError as exc:
+            assert "m1[app]" in str(exc)
+        else:
+            assert isinstance(app.state.store, SqliteResultStore)
+            status, _, body = _asgi_get(app, "/api/health")
+            assert status == 200 and json.loads(body)["ok"] is True
+        # the hostile operator values are restored verbatim, not consumed
+        assert os.environ["M1_APP_PORT"] == "banana"
+        assert os.environ["M1_APP_DATABASE_URL"] == hostile["M1_APP_DATABASE_URL"]
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def test_frontend_shell_and_static_assets() -> None:

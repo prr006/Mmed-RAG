@@ -8,7 +8,10 @@ anything is not evidence.
 
 from __future__ import annotations
 
+import contextlib
+import math
 import random
+import sys
 
 from m1.retrieval.backends import (
     PARITY_SCORE_ATOL,
@@ -216,18 +219,58 @@ def test_tolerances_are_ordered_sensibly() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# The FAISS adapter is declared, unavailable, and says why
+# The FAISS adapter: unavailable → named refusal; available → parity oracle.
+# Both outcomes are asserted for real; absence is *simulated* (sys.modules
+# blocker) so the refusal path is deterministic on every machine instead of
+# depending on — and failing in — whichever environment runs the suite.
 # --------------------------------------------------------------------------- #
+@contextlib.contextmanager
+def _blocked(*names: str):
+    """Make ``names`` behave exactly as if not installed, then restore."""
+    saved = {n: sys.modules.pop(n) for n in list(sys.modules)
+             if any(n == name or n.startswith(name + ".") for name in names)}
+    for name in names:
+        sys.modules[name] = None  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
+
+
 def test_faiss_is_reported_unavailable() -> None:
-    assert faiss_available() is False, "faiss became importable; re-run the full parity gate"
+    with _blocked("faiss", "numpy"):
+        assert faiss_available() is False
 
 
 def test_faiss_backend_fails_with_an_actionable_message() -> None:
-    try:
-        FaissBackend([1], [[1.0, 0.0]], dim=2)
-    except BackendUnavailable as exc:
-        message = str(exc)
-        assert "numpy" in message and "faiss" in message
-        assert "pip install" in message, "the error must say how to enable the backend"
-        return
-    raise AssertionError("FaissBackend constructed without faiss installed")
+    if not faiss_available():
+        try:
+            FaissBackend([1], [[1.0, 0.0]], dim=2)
+        except BackendUnavailable as exc:
+            message = str(exc)
+            assert "numpy" in message and "faiss" in message
+            assert "pip install" in message, "the error must say how to enable the backend"
+            return
+        raise AssertionError("FaissBackend constructed without faiss installed")
+    # faiss importable here: certify the real adapter against the stdlib
+    # oracle (unit-norm queries, since FaissBackend normalises the corpus
+    # only — raw queries would scale every score by ‖q‖). The previous
+    # version asserted construction must fail, i.e. failed on any machine
+    # where faiss was actually installed.
+    rng = random.Random(41)
+    ids = list(range(20))
+    vectors = [[rng.uniform(-1, 1) for _ in range(5)] for _ in ids]
+    queries = []
+    for _ in range(4):
+        raw = [rng.uniform(-1, 1) for _ in range(5)]
+        norm = math.sqrt(sum(v * v for v in raw))
+        queries.append([v / norm for v in raw])
+    result = compare_topk(
+        StdlibBackend(ExactIndex(ids, vectors)),
+        FaissBackend(ids, vectors, dim=5),
+        queries,
+        5,
+    )
+    assert result.ok, result.summary()

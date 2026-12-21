@@ -323,15 +323,20 @@ def test_preflight_reports_facts_and_never_raises() -> None:
 
 
 def test_train_refusal_names_what_is_missing() -> None:
-    import importlib.util
-
     from m1.train.contrastive import TrainingEnvironmentError, require_training_env
 
-    if importlib.util.find_spec("torch") is None:
-        _raises(TrainingEnvironmentError, require_training_env,
-                match="nothing was trained")
-    else:  # pragma: no cover - exercised only on S3 machines
-        assert "torch" in require_training_env()
+    # Outcome-based, not find_spec-based: ``require_training_env`` needs the
+    # whole stack (torch + open_clip + PIL), so keying this branch on torch
+    # alone fails on any machine with a partial training stack. Either the
+    # stack is complete here (and the importable torch module comes back) or
+    # the refusal names what is missing — both are asserted for real.
+    try:
+        env = require_training_env()
+    except TrainingEnvironmentError as exc:
+        assert "nothing was trained" in str(exc)
+        assert any(name in str(exc) for name in ("torch", "open_clip", "PIL")), exc
+    else:
+        assert "torch" in env
 
 
 def test_contrastive_trainer_refuses_a_bad_spec_before_any_import() -> None:
