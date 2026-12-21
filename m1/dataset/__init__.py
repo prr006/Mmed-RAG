@@ -10,6 +10,23 @@ embedding/retrieval/evaluation implementation.
 from __future__ import annotations
 
 from m1.dataset.adapter import (
+    CAPABILITY_COLUMN_LABELS,
+    CAPABILITY_COLUMN_SPLITS,
+    CAPABILITY_CSV_ANNOTATIONS,
+    CAPABILITY_FILE_IMAGES,
+    CAPABILITY_IMAGE_IMAGE_RETRIEVAL,
+    CAPABILITY_IN_NPZ_LABELS,
+    CAPABILITY_JSON_ANNOTATIONS,
+    CAPABILITY_LABEL_TRANSFER,
+    CAPABILITY_MULTICLASS_LABELS,
+    CAPABILITY_MULTILABEL_LABELS,
+    CAPABILITY_NPZ,
+    CAPABILITY_PAIRED_IMAGE_TEXT,
+    CAPABILITY_SIDECAR_LABELS,
+    CAPABILITY_SPLIT_DIRS,
+    CAPABILITY_SPLIT_FILES,
+    CAPABILITY_STRING_LABELS,
+    KNOWN_CAPABILITIES,
     AnnotationContract,
     DatasetAdapter,
     Discovery,
@@ -17,10 +34,13 @@ from m1.dataset.adapter import (
     LabelValue,
     MetadataDecoder,
     SplitResolution,
+    validate_capabilities,
 )
 from m1.dataset.fairvlmed import FAIRVLMED, FairVLMedAdapter
 from m1.dataset.registry import DatasetError, DatasetRegistry
 from m1.dataset.spec import (
+    SPEC_CONTRACT_VERSION,
+    SpecValidationError,
     ArtifactLayout,
     DatasetSpec,
     EmbeddingSpec,
@@ -32,6 +52,8 @@ from m1.dataset.spec import (
     MetadataSchema,
     RetrievalConfig,
     SplitSpec,
+    TaskSpec,
+    validate_dataset_spec,
 )
 
 #: The production registry. FairVLMed is the only registered dataset
@@ -75,6 +97,25 @@ def build_adapter(
 
 __all__ = [
     "ADAPTER_TYPES",
+    "CAPABILITY_COLUMN_LABELS",
+    "CAPABILITY_COLUMN_SPLITS",
+    "CAPABILITY_CSV_ANNOTATIONS",
+    "CAPABILITY_FILE_IMAGES",
+    "CAPABILITY_IMAGE_IMAGE_RETRIEVAL",
+    "CAPABILITY_IN_NPZ_LABELS",
+    "CAPABILITY_JSON_ANNOTATIONS",
+    "CAPABILITY_LABEL_TRANSFER",
+    "CAPABILITY_MULTICLASS_LABELS",
+    "CAPABILITY_MULTILABEL_LABELS",
+    "CAPABILITY_NPZ",
+    "CAPABILITY_PAIRED_IMAGE_TEXT",
+    "CAPABILITY_SIDECAR_LABELS",
+    "CAPABILITY_SPLIT_DIRS",
+    "CAPABILITY_SPLIT_FILES",
+    "CAPABILITY_STRING_LABELS",
+    "KNOWN_CAPABILITIES",
+    "SPEC_CONTRACT_VERSION",
+    "SpecValidationError",
     "AnnotationContract",
     "ArtifactLayout",
     "DatasetAdapter",
@@ -98,5 +139,8 @@ __all__ = [
     "RetrievalConfig",
     "SplitResolution",
     "SplitSpec",
+    "TaskSpec",
     "build_adapter",
+    "validate_capabilities",
+    "validate_dataset_spec",
 ]

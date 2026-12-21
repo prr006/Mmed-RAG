@@ -32,6 +32,12 @@ from pathlib import Path
 
 from m1.data.schema import ImageRecord
 from m1.dataset.adapter import (
+    CAPABILITY_CSV_ANNOTATIONS,
+    CAPABILITY_IN_NPZ_LABELS,
+    CAPABILITY_NPZ,
+    CAPABILITY_SIDECAR_LABELS,
+    CAPABILITY_SPLIT_DIRS,
+    CAPABILITY_SPLIT_FILES,
     AnnotationContract,
     Discovery,
     ImageReader,
@@ -52,6 +58,7 @@ from m1.dataset.spec import (
     MetadataSchema,
     RetrievalConfig,
     SplitSpec,
+    TaskSpec,
 )
 
 #: Verified code tables (FairCLIP README data dictionary). Keys are the
@@ -107,25 +114,38 @@ FAIRVLMED: DatasetSpec = DatasetSpec(
         dtype="uint8",
         shape=(664, 512),
         description="Slo fundus photograph, uint8 grayscale, exactly as stored.",
+        # WP1 descriptors (the defaults already said this; stated explicitly
+        # so the baseline dataset is a complete v2 example).
+        container="npz",
+        decoder="npz-member",
+        channels=1,
+        channel_order="gray",
     ),
     metadata=MetadataSchema(
         fields=(
-            MetadataField(name="age", members=("age",), kind="age"),
+            MetadataField(
+                name="age", members=("age",), kind="age",
+                value_type="integer", display_label="Age",
+            ),
             MetadataField(
                 name="gender", members=("gender",), kind="code",
                 codebook=dict(_GENDER),
+                value_type="category", display_label="Gender", subgroup=True,
             ),
             MetadataField(
                 name="race", members=("race",), kind="code",
                 codebook=dict(_RACE),
+                value_type="category", display_label="Race", subgroup=True,
             ),
             MetadataField(
                 name="ethnicity", members=("ethnicity",), kind="code",
                 codebook=dict(_ETHNICITY),
+                value_type="category", display_label="Ethnicity", subgroup=True,
             ),
             MetadataField(
                 name="language", members=("language",), kind="code",
                 codebook=dict(_LANGUAGE),
+                value_type="category", display_label="Language", subgroup=True,
             ),
             # The real Harvard-FairVLMed layout stores the marital field as
             # ``maritalstatus`` (no underscore); the demo fixture writes
@@ -135,6 +155,7 @@ FAIRVLMED: DatasetSpec = DatasetSpec(
                 members=("maritalstatus", "marital_status"),
                 kind="code",
                 codebook=dict(_MARITAL),
+                value_type="category", display_label="Marital status",
             ),
         ),
         age_min=0,
@@ -153,6 +174,13 @@ FAIRVLMED: DatasetSpec = DatasetSpec(
                 "label-transfer target for the P2 kNN endpoint (D17); "
                 "a recorded dataset label, never a diagnosis"
             ),
+            # WP1 descriptors: the codebook above has always been read as
+            # binary 0/1; stated explicitly now, values unchanged.
+            kind="binary",
+            display_name="Glaucoma",
+            positive_codes=(1,),
+            negative_codes=(0,),
+            applicable_metrics=("AUROC",),
         ),
     ),
     embedding=EmbeddingSpec(
@@ -165,11 +193,16 @@ FAIRVLMED: DatasetSpec = DatasetSpec(
         tol=1e-5,               # |‖v‖ − 1| tolerance at load (spec S4)
         context_len=77,         # CLIP context window (S4.3a)
         text_count=7000,        # P1 corpus = gpt4_summary of the train split
+        # WP1 descriptors (defaults already said the first; text_field names
+        # the annotation column the P1 corpus has always been built from).
+        normalization="l2",
+        text_field="gpt4_summary",
     ),
     retrieval=RetrievalConfig(
         similarity="cosine",
         metric="cosine",
         k_store=15,             # deepest approved consumer (rank_run.K_STORE)
+        tie_break="score_desc,id_asc",
     ),
     eval=EvalEndpoints(
         p1=(
@@ -194,6 +227,27 @@ FAIRVLMED: DatasetSpec = DatasetSpec(
             "pairs_total": 2281,
             "pairs_images": 909,
         },
+        # WP1 structured descriptors of the existing P1/P2 constructions.
+        # Descriptive only in WP1 — engines still use the legacy fields.
+        tasks=(
+            TaskSpec(
+                task_id="P1",
+                kind="paired_image_text",
+                query_split="training",
+                corpus_split="training",
+                metrics=("R@1", "R@5", "R@10", "MRR@10"),
+                claim_scope="frozen_alignment",
+            ),
+            TaskSpec(
+                task_id="P2",
+                kind="label_transfer",
+                query_split="test",
+                corpus_split="training",
+                label_name="glaucoma",
+                metrics=("AUROC",),
+                claim_scope="knn_confirmatory",
+            ),
+        ),
     ),
     artifact_hints=ArtifactLayout(
         records="records.json",
@@ -224,12 +278,12 @@ FAIRVLMED: DatasetSpec = DatasetSpec(
 #: Format/support declarations for this adapter — what it can serve today.
 FAIRVLMED_CAPABILITIES: frozenset[str] = frozenset(
     {
-        "npz",                # record container (image + members)
-        "csv-annotations",    # data_summary.csv is the annotation of record
-        "split-dirs",         # Training/Validation/Test directory evidence
-        "split-files",        # split_files.csv evidence
-        "in-npz-labels",      # glaucoma member inside the record NPZ
-        "sidecar-labels",     # test_labels.json-style filename→code files
+        CAPABILITY_NPZ,                  # record container (image + members)
+        CAPABILITY_CSV_ANNOTATIONS,      # data_summary.csv is the annotation of record
+        CAPABILITY_SPLIT_DIRS,           # Training/Validation/Test directory evidence
+        CAPABILITY_SPLIT_FILES,          # split_files.csv evidence
+        CAPABILITY_IN_NPZ_LABELS,        # glaucoma member inside the record NPZ
+        CAPABILITY_SIDECAR_LABELS,       # test_labels.json-style filename→code files
     }
 )
 
