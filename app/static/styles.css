@@ -814,6 +814,18 @@ main {
 .kv dd { margin: 0; word-break: break-word; }
 .kv dd.mono { font-family: var(--mono); font-size: 12.5px; }
 
+/* metadata tri-state: value / not recorded / decode error */
+.meta-missing { color: var(--paper-3); font-style: italic; }
+.meta-error { color: var(--warn); }
+.meta-code { font-family: var(--mono); font-size: 12.5px; color: var(--paper); }
+.meta-code-note { color: var(--paper-3); font-size: 12px; }
+.meta-legend {
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 14px 0 0;
+  max-width: 66ch;
+}
+
 /* similar results */
 .similar-panel { min-width: 0; }
 .similar-intro {

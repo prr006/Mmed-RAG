@@ -364,6 +364,133 @@ def test_metadata_is_hidden_by_default() -> None:
     assert rec_loud["metadata"]["age"] is not None
 
 
+# --------------------------------------------------------------------------- #
+# metadata: actual FairVLMed schema (text age + int64 codes) vs fixture schema
+# --------------------------------------------------------------------------- #
+def test_metadata_reads_actual_fairvlmed_schema() -> None:
+    """Real Harvard-FairVLMed NPZs: ``age`` is a <U string, the demographic
+    fields are int64 category codes, and the marital member is
+    ``maritalstatus`` (no underscore). All must decode to meaningful values
+    under the API's stable six keys."""
+    from app.explorer import META_MEMBERS, decode_record_metadata
+    from app.npz_image import ImageReadError, MemberMissing, read_scalar_member
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "data_06691.npz"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("age.npy", _npy_bytes("<U2", (), "62".encode("utf-32-le")))
+            zf.writestr("gender.npy", _npy_bytes("<i8", (), struct.pack("<q", 1)))
+            zf.writestr("race.npy", _npy_bytes("<i8", (), struct.pack("<q", 0)))
+            zf.writestr("ethnicity.npy", _npy_bytes("<i8", (), struct.pack("<q", -1)))
+            zf.writestr("language.npy", _npy_bytes("<i8", (), struct.pack("<q", 1)))
+            zf.writestr("maritalstatus.npy", _npy_bytes("<i8", (), struct.pack("<q", 1)))
+            zf.writestr("glaucoma.npy", _npy_bytes("<i8", (), struct.pack("<q", 1)))
+
+        meta = decode_record_metadata(path)
+        # stable API keys — marital_status key preserved for compatibility
+        assert set(meta) == set(META_MEMBERS)
+        assert meta == {
+            "age": 62,               # text age validated to an int, not coerced blindly
+            "gender": "Male",        # verified code translation (FairCLIP data dictionary)
+            "race": "Asian",
+            "ethnicity": "Unknown",  # -1 is documented as Unknown
+            "language": "Spanish",
+            "marital_status": "Single",  # read from `maritalstatus`, exposed under old key
+        }
+        # the glaucoma label is NOT part of metadata (it comes from the label store)
+        assert "glaucoma" not in meta
+
+        # scalar reader contract: missing member is a distinct, catchable error
+        _raises(MemberMissing, match="no member",
+                fn=lambda: read_scalar_member(path, "absent"))
+        _raises(ImageReadError, match="no member",  # subclass still satisfies old tests
+                fn=lambda: read_scalar_member(path, "absent"))
+        # non-scalar members are refused, never partially decoded
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("vec.npy", _npy_bytes("<i8", (2,), struct.pack("<qq", 1, 2)))
+        _raises(ImageReadError, match="not a scalar",
+                fn=lambda: read_scalar_member(path, "vec"))
+
+
+def test_metadata_preserves_unknown_codes_and_separates_errors() -> None:
+    """Undocumented category codes stay raw (never invented meanings);
+    invalid ages become explicit error entries quoting the recorded value;
+    missing fields stay None — errors and absence are distinguishable."""
+    from app.explorer import decode_record_metadata
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "edge.npz"
+        with zipfile.ZipFile(path, "w") as zf:
+            # non-numeric age → error dict with the raw value quoted
+            zf.writestr("age.npy", _npy_bytes(
+                "<U7", (), "unknown".encode("utf-32-le")))
+            # codes outside the documented tables → preserved as raw ints
+            zf.writestr("gender.npy", _npy_bytes("<i8", (), struct.pack("<q", 7)))
+            zf.writestr("maritalstatus.npy", _npy_bytes("<i8", (), struct.pack("<q", 250)))
+            # race / ethnicity / language absent entirely → None (not errors)
+        meta = decode_record_metadata(path)
+
+    assert isinstance(meta["age"], dict) and "error" in meta["age"]
+    assert "unknown" in meta["age"]["error"]   # recorded value quoted, not dropped
+    assert meta["gender"] == 7                 # unknown code preserved verbatim
+    assert meta["marital_status"] == 250       # unknown code preserved verbatim
+    assert meta["race"] is None                # missing ≠ decode error
+    assert meta["ethnicity"] is None
+    assert meta["language"] is None
+
+
+def test_metadata_age_validation_edges() -> None:
+    """Age is validated (integer-like, plausible range) rather than blindly
+    coerced; empty values read as 'not recorded'."""
+    from app.explorer import decode_record_metadata
+
+    cases = [
+        ("62", 62),          # real-dataset text age → int
+        (" 41 ", 41),        # whitespace tolerated
+        ("250", {"error": True}),      # implausible → error, not a silent pass
+        ("sixty", {"error": True}),    # non-numeric → error, not a crash
+        ("", None),          # empty → not recorded
+    ]
+    for age_text, expected in cases:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "age.npz"
+            payload = age_text.encode("utf-32-le").ljust(24, b"\x00")
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("age.npy", _npy_bytes("<U6", (), payload))
+            meta = decode_record_metadata(path)
+        value = meta["age"]
+        if expected == {"error": True}:
+            assert isinstance(value, dict) and "error" in value, (age_text, value)
+            assert age_text.strip() in value["error"] or str(int(age_text)) in value["error"]
+        else:
+            assert value == expected, (age_text, value)
+
+    # numeric (fixture-style) ages are range-checked too
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "numage.npz"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("age.npy", _npy_bytes("<i8", (), struct.pack("<q", 61)))
+        assert decode_record_metadata(path)["age"] == 61
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("age.npy", _npy_bytes("<i8", (), struct.pack("<q", 999)))
+        bad = decode_record_metadata(path)["age"]
+        assert isinstance(bad, dict) and "999" in bad["error"]
+
+
+def test_metadata_fixture_schema_still_supported() -> None:
+    """The demo fixture's storage types (numeric <i8 age, text categories,
+    `marital_status` member name) must keep decoding exactly as before."""
+    from app.explorer import META_MEMBERS, decode_record_metadata
+
+    root = _fixture()
+    records = json.loads((root / "records.json").read_text(encoding="utf-8"))
+    meta = decode_record_metadata(root / records[0]["path"])
+    assert set(meta) == set(META_MEMBERS)
+    assert isinstance(meta["age"], int) and 0 <= meta["age"] <= 120
+    assert meta["gender"] in ("Female", "Male", "Other")
+    assert isinstance(meta["marital_status"], str) and meta["marital_status"]
+
+
 def test_reads_never_modify_frozen_fixture() -> None:
     root = _fixture()
 
@@ -569,6 +696,13 @@ def test_frontend_shell_and_static_assets() -> None:
     # demo instances mark fixture numbers as synthetic — never as research
     assert "Synthetic demo result" in js
     assert "as recorded" in js
+    # metadata tri-state: value / not recorded / decode error, with
+    # undocumented category codes preserved verbatim (never invented)
+    assert "not recorded" in js
+    assert "could not be decoded" in js
+    assert "meaning not documented" in js
+    # the glaucoma label is framed as the dataset's recorded label, not a diagnosis
+    assert "recorded glaucoma label" in js
     assert len(css) > 4000 and ":root" in css and "@media" in css
 
     if not _HAS_FASTAPI:

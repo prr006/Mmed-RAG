@@ -16,6 +16,7 @@ no partial images, no guessed dtypes, no silent coercion.
 
 from __future__ import annotations
 
+import struct
 import zipfile
 from pathlib import Path
 
@@ -32,9 +33,26 @@ MAX_IMAGE_BYTES = 32 * 1024 * 1024
 #: Demographic strings are tiny; anything beyond this is refused.
 MAX_TEXT_BYTES = 4096
 
+#: struct formats for the numeric scalar kinds the dataset actually stores
+#: (``(<|>)i|u|f{1,2,4,8}``), keyed by (kind letter, itemsize).
+_STRUCT_FMT: dict[tuple[str, int], str] = {
+    ("i", 1): "b", ("i", 2): "h", ("i", 4): "i", ("i", 8): "q",
+    ("u", 1): "B", ("u", 2): "H", ("u", 4): "I", ("u", 8): "Q",
+    ("f", 4): "f", ("f", 8): "d",
+}
+
 
 class ImageReadError(RuntimeError):
     """An NPZ member is missing, malformed, or not of the expected shape."""
+
+
+class MemberMissing(ImageReadError):
+    """The archive does not contain the requested member at all.
+
+    A subclass of :class:`ImageReadError` so existing refusal handling keeps
+    working, but callers that want to fall back to an alternate member name
+    can catch this case precisely instead of matching on message text.
+    """
 
 
 def _member_payload(zf: zipfile.ZipFile, member: str, *, cap: int) -> tuple[bytes, object]:
@@ -42,7 +60,7 @@ def _member_payload(zf: zipfile.ZipFile, member: str, *, cap: int) -> tuple[byte
     try:
         info = zf.getinfo(member)
     except KeyError:
-        raise ImageReadError(f"no member {member!r} (have {sorted(n for n in zf.namelist())[:8]}…)")
+        raise MemberMissing(f"no member {member!r} (have {sorted(n for n in zf.namelist())[:8]}…)")
     if info.file_size > cap + MAX_HEADER_BYTES:
         raise ImageReadError(
             f"member {member!r} is {info.file_size} bytes — over the {cap} byte cap"
@@ -161,3 +179,68 @@ def read_numeric_member(path: str | Path, member: str) -> tuple:
         return read_small_array(path, member if member.endswith(".npy") else f"{member}.npy")
     except NpzError as exc:
         raise ImageReadError(str(exc)) from None
+
+
+def read_scalar_member(path: str | Path, member: str) -> str | int | float:
+    """Decode ONE scalar metadata member of a FairVLMed NPZ.
+
+    Handles the dataset's actual mixed storage types without guessing:
+
+    * ``<U`` / ``|S`` text scalars — e.g. ``age`` stored as the string
+      ``"62"`` — returned as ``str``;
+    * integer/float scalars — the demographic category codes
+      (``gender``, ``race``, ``ethnicity``, ``language``,
+      ``maritalstatus``, ``glaucoma``) — returned as ``int``/``float``.
+
+    Raises :class:`MemberMissing` when the member is absent (so callers can
+    try an alternate member name) and :class:`ImageReadError` for anything
+    else: malformed archives, non-scalar shapes, unsupported dtypes. Never
+    partially decodes, never reinterprets bytes across kinds.
+    """
+    target = Path(path)
+    name = member if member.endswith(".npy") else f"{member}.npy"
+    try:
+        with zipfile.ZipFile(target) as zf:
+            raw, _ = _member_payload(zf, name, cap=MAX_TEXT_BYTES)
+    except zipfile.BadZipFile as exc:
+        raise ImageReadError(f"{target.name}: not a valid NPZ ({exc})") from None
+    except OSError as exc:
+        raise ImageReadError(f"{target.name}: unreadable ({exc})") from None
+    try:
+        header = parse_npy_header(raw)
+    except NpzError as exc:
+        raise ImageReadError(f"{target.name}:{name}: {exc}") from None
+    if header.size != 1:
+        raise ImageReadError(
+            f"{target.name}:{name}: shape {header.shape} is not a scalar — "
+            "metadata members hold a single value"
+        )
+    descr = header.descr.strip("'\"")
+    if header.kind.startswith("U"):
+        try:
+            chars = int(header.kind[1:])
+        except ValueError:
+            raise ImageReadError(f"{target.name}:{name}: odd unicode dtype {descr!r}") from None
+        body = _payload_body(raw, 1, chars * 4)
+        return body.decode("utf-32-le").rstrip("\x00")
+    if header.kind.startswith("S"):
+        try:
+            chars = int(header.kind[1:])
+        except ValueError:
+            raise ImageReadError(f"{target.name}:{name}: odd bytes dtype {descr!r}") from None
+        body = _payload_body(raw, 1, chars)
+        return body.decode("latin1").rstrip("\x00")
+    kind = header.kind
+    if kind and kind[0] in "iuf" and kind[1:].isdigit():
+        width = int(kind[1:])
+        fmt = _STRUCT_FMT.get((kind[0], width))
+        if fmt is None:
+            raise ImageReadError(f"{target.name}:{name}: unsupported numeric dtype {descr!r}")
+        body = _payload_body(raw, 1, width)
+        endian = descr[:1] if descr[:1] in "<>!=" else "="
+        (value,) = struct.unpack(endian + fmt, body[:width])
+        return value
+    raise ImageReadError(
+        f"{target.name}:{name}: dtype {descr!r} is neither text nor a number — "
+        "refusing to guess a metadata value"
+    )

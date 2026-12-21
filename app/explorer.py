@@ -22,6 +22,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,9 +36,142 @@ from app.settings import Settings, load_settings
 IMAGE_MEMBER = "slo_fundus"
 
 #: Demographic members shown only on explicit request (sensitive fields).
+#: Keys are the stable API/JSON names (kept for compatibility); values in
+#: :data:`META_MEMBER_ALIASES` map them to the NPZ member names to try, in
+#: order. The real Harvard-FairVLMed layout stores the marital field as
+#: ``maritalstatus`` (no underscore); the demo fixture writes
+#: ``marital_status`` — both are supported.
 META_MEMBERS: tuple[str, ...] = (
     "age", "gender", "race", "ethnicity", "language", "marital_status",
 )
+
+META_MEMBER_ALIASES: dict[str, tuple[str, ...]] = {
+    "age": ("age",),
+    "gender": ("gender",),
+    "race": ("race",),
+    "ethnicity": ("ethnicity",),
+    "language": ("language",),
+    "marital_status": ("maritalstatus", "marital_status"),
+}
+
+#: Category-code translation verified against the dataset maintainers'
+#: authoritative data dictionary: Harvard-Ophthalmology-AI-Lab/FairCLIP
+#: (CVPR 2024, arXiv:2403.19949) README, section "Each NPZ file has the
+#: following fields" — the official schema for Harvard-FairVLMed, the
+#: 10,000-record dataset this application serves. Codes NOT listed here are
+#: NEVER guessed: they are preserved as raw integers and shown verbatim.
+FAIRVLMED_CODES: dict[str, dict[int, str]] = {
+    "gender": {0: "Female", 1: "Male"},
+    "race": {0: "Asian", 1: "Black", 2: "White"},
+    "ethnicity": {0: "non-Hispanic", 1: "Hispanic", -1: "Unknown"},
+    "language": {0: "English", 1: "Spanish", 2: "Other", -1: "Unknown"},
+    "marital_status": {
+        0: "Marriage or Partnered", 1: "Single", 2: "Divorced",
+        3: "Widowed", 4: "Legally Separated", -1: "Unknown",
+    },
+}
+
+#: Plausible human age bounds used to VALIDATE age values (text or numeric)
+#: before display. Out-of-range or non-numeric values become explicit error
+#: entries quoting the recorded value — never silently coerced, never
+#: dropped. The dataset's own age distribution (60.9 ± 16.2 years, FairCLIP
+#: paper) sits well inside this window.
+AGE_MIN, AGE_MAX = 0, 120
+
+
+def _validate_age(value: str | int | float) -> int | dict[str, str]:
+    """Validate one recorded age; return an int or an explicit error entry.
+
+    Text ages from the real dataset (``"62"``) are accepted only when they
+    are integer-like and inside ``[AGE_MIN, AGE_MAX]``. Anything else —
+    non-numeric text, fractional numbers, implausible ranges — becomes
+    ``{"error": ...}`` quoting the recorded value: validated, not blindly
+    coerced, and never confused with a *missing* field.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"\d{1,3}(?:\.0+)?", text):
+            return {
+                "error": f"age {value!r} is not a number — recorded value "
+                         "quoted here, not coerced"
+            }
+        number = int(float(text))
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return {
+                "error": f"age {value!r} is not an integer — recorded value "
+                         "quoted here, not coerced"
+            }
+        number = int(value)
+    else:
+        number = int(value)
+    if not (AGE_MIN <= number <= AGE_MAX):
+        return {
+            "error": f"age {number} is outside the plausible range "
+                     f"{AGE_MIN}–{AGE_MAX} — recorded value quoted here"
+        }
+    return number
+
+
+def _decode_categorical(key: str, value: str | int | float) -> str | int | dict[str, str] | None:
+    """Decode one demographic category field.
+
+    * text values (the demo fixture stores words) pass through unchanged;
+    * integer codes are translated ONLY when the code's meaning is verified
+      in :data:`FAIRVLMED_CODES` — codes without documented meanings are
+      preserved as raw integers so nothing is ever invented;
+    * empty text means "not recorded" (``None``).
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return {
+                "error": f"{key} value {value!r} is not an integer category code"
+            }
+        value = int(value)
+    code = int(value)
+    return FAIRVLMED_CODES.get(key, {}).get(code, code)
+
+
+def decode_record_metadata(path: str | Path) -> dict[str, Any]:
+    """Decode the six demographic members of one FairVLMed NPZ.
+
+    Returns the stable six-key mapping the API exposes (only on explicit
+    ``meta=1`` requests):
+
+    * decoded value (``str``/``int``) when present and valid,
+    * ``None`` when the member is absent from this record — shown as
+      "not recorded",
+    * ``{"error": "<reason>"}`` when the member exists but cannot be
+      decoded or validated — deliberately distinct from ``None`` so the
+      interface can tell missing data apart from a decode failure.
+
+    Member lookup follows :data:`META_MEMBER_ALIASES` (real dataset name
+    first, fixture alias second).
+    """
+    result: dict[str, Any] = {}
+    for key in META_MEMBERS:
+        result[key] = None
+        for member in META_MEMBER_ALIASES[key]:
+            try:
+                raw_value = npz_image.read_scalar_member(path, member)
+            except npz_image.MemberMissing:
+                continue  # try the next alias for this field
+            except npz_image.ImageReadError as exc:
+                result[key] = {"error": str(exc)}  # present but unreadable
+                break
+            if isinstance(raw_value, str) and not raw_value.strip():
+                result[key] = None  # present but empty → not recorded
+                break
+            if key == "age":
+                result[key] = _validate_age(raw_value)
+            else:
+                result[key] = _decode_categorical(key, raw_value)
+            break
+    return result
+
 
 #: Caps so a hostile or broken file cannot become a denial of service.
 MAX_RECORDS_BYTES = 64 * 1024 * 1024
@@ -635,17 +769,13 @@ class ExplorerService:
     # ------------------------------------------------------------- metadata
     @functools.lru_cache(maxsize=256)
     def _metadata_for(self, rec: Record) -> dict[str, Any]:
-        meta: dict[str, Any] = {}
-        for member in META_MEMBERS:
-            try:
-                if member == "age":
-                    values = npz_image.read_numeric_member(rec.path, member)
-                    meta[member] = values[0] if len(values) == 1 else list(values)
-                else:
-                    meta[member] = npz_image.read_text_member(rec.path, member)
-            except npz_image.ImageReadError:
-                meta[member] = None   # field absent in this record — shown as "—"
-        return meta
+        """Six-key demographic mapping; values are str|int|None|{"error": …}.
+
+        Only reached through an explicit ``meta=1`` request — never part of
+        the default view. See :func:`decode_record_metadata` for the
+        missing-vs-error and code-translation rules.
+        """
+        return decode_record_metadata(rec.path)
 
     def _label_for(self, rec: Record) -> int | None:
         corpus_labels, test_labels = self._ensure_labels()

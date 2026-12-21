@@ -164,12 +164,35 @@ function kvTable(rows) {
     }</dd>`).join("")}</dl>`;
 }
 
+const CATEGORICAL_META = new Set(["gender", "race", "ethnicity", "language", "marital_status"]);
+
 function metaTable(meta) {
   const names = {
     age: "Age", gender: "Gender", race: "Race", ethnicity: "Ethnicity",
     language: "Language", marital_status: "Marital status",
   };
-  return kvTable(Object.entries(meta || {}).map(([k, v]) => [names[k] || k, v ?? "—"]));
+  const rows = Object.entries(meta || {}).map(([k, v]) => {
+    let cell;
+    if (v === null || v === undefined) {
+      /* field absent from this record — distinct from a decode failure */
+      cell = `<span class="meta-missing">not recorded</span>`;
+    } else if (typeof v === "object") {
+      /* present but undecodable/invalid — the reason travels with it */
+      cell = `<span class="meta-error">could not be decoded — ${esc(v.error || "unknown error")}</span>`;
+    } else if (CATEGORICAL_META.has(k) && typeof v === "number") {
+      /* an integer category code with no verified meaning — never invented */
+      cell = `<span class="meta-code">code ${esc(v)}</span>`
+        + ` <span class="meta-code-note">— meaning not documented</span>`;
+    } else {
+      cell = esc(String(v));
+    }
+    return `<dt>${esc(names[k] || k)}</dt><dd>${cell}</dd>`;
+  }).join("");
+  return `<dl class="kv">${rows}</dl>
+    <p class="faint meta-legend">Category names are translated from the official
+      FairVLMed data dictionary (the dataset maintainers' FairCLIP repository);
+      codes without a documented meaning are shown as raw codes. Age is validated
+      as a number — never blindly coerced.</p>`;
 }
 
 /* ------------------------------------------------------------------ modal */
@@ -759,8 +782,10 @@ function paintViewer() {
         ${d.metadata ? metaTable(d.metadata) : `<p class="muted" style="margin-top:0">No demographic fields recorded for this image.</p>`}
         <p class="faint" style="font-size:12.5px;margin-bottom:0">
           Demographic fields are sensitive: they appear only in this section and
-          never in the main view. The stored label shown above is a research
-          annotation on the record — not a diagnosis.</p>`;
+          never in the main view. The stored label shown above is
+          <strong>the dataset’s recorded glaucoma label</strong> — an annotation
+          carried in the dataset’s label files for research evaluation, not a
+          clinical diagnosis of any person.</p>`;
     });
   }
 }
@@ -908,9 +933,11 @@ async function openMatch(row) {
         body.innerHTML = `${metaTable(full.metadata)}
           ${full.glaucoma_label != null ? `
             <div class="callout callout-calm" style="margin-top:16px">
-              <strong>Stored research label</strong>
-              <p>Label ${full.glaucoma_label} on this training record — used only to measure
-                 the experiment afterwards. Not a diagnosis, and not used to pick this match.</p>
+              <strong>Dataset’s recorded label</strong>
+              <p>This training record carries the dataset’s recorded glaucoma label
+                 (${full.glaucoma_label}) — a research annotation used only to measure
+                 the experiment afterwards. It is not a clinical diagnosis, and it
+                 played no part in picking this match.</p>
             </div>` : ""}`;
       } catch (err) {
         body.dataset.loaded = "";
