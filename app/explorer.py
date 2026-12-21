@@ -79,7 +79,9 @@ AGE_MIN, AGE_MAX = FAIRVLMED.metadata.age_min, FAIRVLMED.metadata.age_max
 
 
 def _validate_age(
-    value: str | int | float, age_min: int = AGE_MIN, age_max: int = AGE_MAX
+    value: str | int | float,
+    age_min: int | None = AGE_MIN,
+    age_max: int | None = AGE_MAX,
 ) -> int | dict[str, str]:
     """Validate one recorded age; return an int or an explicit error entry.
 
@@ -87,8 +89,15 @@ def _validate_age(
     are integer-like and inside ``[AGE_MIN, AGE_MAX]``. Anything else —
     non-numeric text, fractional numbers, implausible ranges — becomes
     ``{"error": ...}`` quoting the recorded value: validated, not blindly
-    coerced, and never confused with a *missing* field.
+    coerced, and never confused with a *missing* field. A dataset that
+    declares no age bounds (``None`` = not applicable, WP-α2) quotes the
+    recorded value the same way rather than inventing a range.
     """
+    if age_min is None or age_max is None:
+        return {
+            "error": f"age {value!r} quoted here — dataset declares no age "
+            "bounds (not applicable)"
+        }
     if isinstance(value, str):
         text = value.strip()
         if not re.fullmatch(r"\d{1,3}(?:\.0+)?", text):

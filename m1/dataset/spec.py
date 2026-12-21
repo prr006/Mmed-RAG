@@ -124,12 +124,20 @@ class MetadataField:
 
 @dataclass(frozen=True, slots=True)
 class MetadataSchema:
-    """All metadata fields exposed for one dataset, with verification bounds."""
+    """All metadata fields exposed for one dataset, with verification bounds.
+
+    ``age_min``/``age_max``/``codebook_source`` are ``None`` when not
+    applicable (no ``age``-kind field / no codebooks) — explicit N/A, never
+    fabricated placeholder values. ``validate_dataset_spec`` ties them to
+    the fields that need them one-directionally: an ``age`` field requires
+    bounds and a codebook requires a source (bounds/source present without
+    such a field remains allowed — this check never invents a field).
+    """
 
     fields: tuple[MetadataField, ...]
-    age_min: int
-    age_max: int
-    codebook_source: str               # where the code tables were verified
+    age_min: int | None
+    age_max: int | None
+    codebook_source: str | None        # where the code tables were verified
 
     def aliases(self) -> dict[str, tuple[str, ...]]:
         """Canonical key → member candidates (the explorer's alias mapping)."""
@@ -490,15 +498,42 @@ def validate_dataset_spec(spec: DatasetSpec) -> DatasetSpec:
             f"metadata must be a MetadataSchema, got {type(spec.metadata).__name__}"
         )
     metadata = spec.metadata
-    if not _is_int(metadata.age_min) or not _is_int(metadata.age_max):
-        _spec_fail("metadata.age_min/age_max must be integers")
-    if int(metadata.age_min) > int(metadata.age_max):
+    age_min, age_max = metadata.age_min, metadata.age_max
+    if (age_min is None) != (age_max is None):
         _spec_fail(
-            f"metadata age range is inverted: {metadata.age_min!r} > {metadata.age_max!r}"
+            "metadata.age_min/age_max must be both integers or both None "
+            f"(got age_min={age_min!r}, age_max={age_max!r}) — None means "
+            "'no age field' (not applicable), never one-sided"
         )
-    _require_nonempty_str(metadata.codebook_source, "metadata.codebook_source")
+    if age_min is not None and age_max is not None:
+        if not _is_int(age_min) or not _is_int(age_max):
+            _spec_fail("metadata.age_min/age_max must be integers or None")
+        if int(age_min) > int(age_max):
+            _spec_fail(
+                f"metadata age range is inverted: {age_min!r} > {age_max!r}"
+            )
+    if metadata.codebook_source is not None:
+        _require_nonempty_str(metadata.codebook_source, "metadata.codebook_source")
     if not isinstance(metadata.fields, tuple):
         _spec_fail("metadata.fields must be a tuple of MetadataField")
+    # N/A tie rules (WP-α1b): None means "not applicable" — a declared
+    # age-kind field requires bounds, a declared codebook requires a source.
+    # The field loop below refuses non-MetadataField entries regardless.
+    _declared = [f for f in metadata.fields if isinstance(f, MetadataField)]
+    if age_min is None and any(f.kind == "age" for f in _declared):
+        _spec_fail(
+            "metadata: an 'age'-kind field is declared but age_min/age_max "
+            "are None (not applicable) — age bounds are required whenever "
+            "an age field exists"
+        )
+    if metadata.codebook_source is None and any(
+        f.codebook is not None or f.string_codebook is not None for f in _declared
+    ):
+        _spec_fail(
+            "metadata: a field declares a codebook but codebook_source is "
+            "None (not applicable) — a verified codebook source is required "
+            "whenever a codebook exists"
+        )
     seen_fields: set[str] = set()
     for item in metadata.fields:
         if not isinstance(item, MetadataField):

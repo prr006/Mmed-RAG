@@ -48,8 +48,19 @@ def _resolve(dataset_id: str):
 
 
 def _adapter_for(spec):
-    """Registered adapter with the app's NPZ decode seam injected when
-    available (tools may import app; m1 never does — D21)."""
+    """Registered adapter with the app's decode seams injected when
+    available (tools may import app; m1 never does — D21). File-images
+    datasets (IU-Xray) take no NPZ seam: they receive the app-layer PIL
+    PNG decoder (WP-β1) instead; image loads still refuse by name when no
+    decoder/Pillow or no image root is available."""
+    if spec.image.container == "file-images":
+        # WP-β1: wire the app-layer PIL PNG decoder (lazy PIL import inside
+        # app.png_image; absent Pillow refuses by name at decode time).
+        try:
+            from app import png_image
+        except Exception:  # pragma: no cover - app always present in-repo
+            return build_adapter(spec.dataset_id)
+        return build_adapter(spec.dataset_id, file_decoder=png_image.read_png_rgb)
     try:
         from app import npz_image
     except Exception:  # pragma: no cover - app always present in-repo
@@ -128,7 +139,16 @@ def _run(spec, root: Path, task_id: str, vectors_path: Path, out: Path,
     provider = None
     factory = getattr(adapter, "image_provider", None)
     if callable(factory):
-        provider = factory()
+        try:
+            provider = factory()
+        except DatasetError as exc:
+            # e.g. an adapter whose image root/decoder is unwired refuses
+            # by name — exit 2 cleanly instead of crashing mid-run.
+            print(
+                f"image provider unavailable for {spec.dataset_id!r}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
 
     vectors = _load_vectors(vectors_path)
     try:

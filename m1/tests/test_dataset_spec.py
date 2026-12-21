@@ -159,7 +159,9 @@ def test_unknown_dataset_id_refuses_by_name() -> None:
 
 
 def test_production_registry_holds_only_fairvlmed() -> None:
-    assert REGISTRY.ids() == ("fairvlmed",)
+    # WP-α2: IU-Xray (annotation-only) joins the registry; FairVLMed
+    # remains the only *production* dataset. ids() is sorted.
+    assert REGISTRY.ids() == ("fairvlmed", "iu-xray")
     assert REGISTRY.get("fairvlmed") is FAIRVLMED
 
 

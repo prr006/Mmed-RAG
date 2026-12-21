@@ -354,7 +354,9 @@ def test_fairvlmed_capabilities_are_known_and_unchanged() -> None:
 
 
 def test_production_registry_still_holds_only_fairvlmed() -> None:
-    assert REGISTRY.ids() == ("fairvlmed",)
+    # WP-α2: IU-Xray (annotation-only) joins the registry; FairVLMed
+    # remains the only *production* dataset. ids() is sorted.
+    assert REGISTRY.ids() == ("fairvlmed", "iu-xray")
     assert REGISTRY.get("fairvlmed") is FAIRVLMED
 
 

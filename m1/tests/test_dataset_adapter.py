@@ -129,9 +129,10 @@ def test_adapter_conforms_to_protocol_and_declares_capabilities() -> None:
             "sidecar-labels",
         }
     )
-    # FairVLMed remains the only production dataset (Stage 1 invariant).
+    # WP-α2 registers IU-Xray (annotation-only) alongside FairVLMed
+    # (production); ids() is sorted and refuses unknown ids by name.
     from m1.dataset import REGISTRY
-    assert REGISTRY.ids() == ("fairvlmed",)
+    assert REGISTRY.ids() == ("fairvlmed", "iu-xray")
 
 
 # --------------------------------------------------------------------------- #

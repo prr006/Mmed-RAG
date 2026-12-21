@@ -49,8 +49,17 @@ from m1.dataset.fairvlmed import (
     FairVLMedAdapter,
     canonical_record_from_image_record,
 )
+from m1.dataset.iuxray import (
+    IU_XRAY,
+    IU_XRAY_CAPABILITIES,
+    IUxrayAdapter,
+    IUxrayAlignmentRecord,
+    IUxrayVqaRecord,
+    classify_answer,
+)
 from m1.dataset.images import (
     DecodedImage,
+    FileImageDecoder,
     FileImageProvider,
     ImageProvider,
     ImageProviderError,
@@ -92,13 +101,13 @@ from m1.dataset.spec import (
     validate_dataset_spec,
 )
 
-#: The production registry. FairVLMed is the only registered dataset
-#: (Phase 2 boundary): unknown ids are refused by name, never defaulted.
-REGISTRY = DatasetRegistry((FAIRVLMED,))
+#: The production registry. FairVLMed (production) and IU-Xray
+#: (annotation-only, WP-α2): unknown ids are refused by name, never defaulted.
+REGISTRY = DatasetRegistry((FAIRVLMED, IU_XRAY))
 
 #: Dataset id → adapter class. Kept in lockstep with the registry: a dataset
 #: registered without an adapter is a wiring error, refused below.
-ADAPTER_TYPES: dict[str, type] = {"fairvlmed": FairVLMedAdapter}
+ADAPTER_TYPES: dict[str, type] = {"fairvlmed": FairVLMedAdapter, "iu-xray": IUxrayAdapter}
 
 
 def build_adapter(
@@ -106,12 +115,15 @@ def build_adapter(
     *,
     read_image: ImageReader | None = None,
     decode_metadata: MetadataDecoder | None = None,
+    file_decoder: FileImageDecoder | None = None,
 ) -> DatasetAdapter:
     """Construct the registered adapter for ``dataset_id``.
 
     The registry resolves (and refuses unknown ids by name); the adapter
     class comes from :data:`ADAPTER_TYPES`. The decode seams are injected by
-    the caller — this package never imports ``app`` (D21).
+    the caller — this package never imports ``app`` (D21). File-images
+    datasets take ``file_decoder`` (path -> payload) instead of the NPZ
+    seams; the FairVLMed branch is unchanged.
     """
     spec = REGISTRY.get(dataset_id)              # unknown id → DatasetError
     adapter_type = ADAPTER_TYPES.get(dataset_id)
@@ -120,9 +132,12 @@ def build_adapter(
             f"dataset {dataset_id!r} is registered but has no adapter — "
             f"adapters exist for: {sorted(ADAPTER_TYPES)}"
         )
-    adapter = adapter_type(
-        read_image=read_image, decode_metadata=decode_metadata
-    )
+    if spec.image.container == "file-images":
+        adapter = adapter_type(file_decoder=file_decoder)  # type: ignore[call-arg]
+    else:
+        adapter = adapter_type(
+            read_image=read_image, decode_metadata=decode_metadata
+        )
     if adapter.spec.dataset_id != spec.dataset_id:  # pragma: no cover - invariant
         raise DatasetError(
             f"adapter for {dataset_id!r} carries spec "

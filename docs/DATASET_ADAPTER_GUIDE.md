@@ -123,3 +123,90 @@ An adapter implements the `DatasetAdapter` protocol
    (`generic_run` or the CLI) on a small tree — synthetic first.
 5. Serve it: point `M1_APP_DATASET` at the new id; the descriptor,
    labels, and stats follow the spec with no code change.
+
+## 7. IU-Xray (WP-α2): an annotation-only second dataset
+
+IU-Xray (`iu-xray`) is registered with an **annotation-only** adapter
+(`m1/dataset/iuxray.py`). WP-α2 deliberately does not download or decode
+images, generate embeddings, or run retrieval; the `file-images`
+capability is unclaimed and the paired-retrieval task (`IU-PAIRED`) is
+declared **deferred/descriptive** — the generic runner does not score
+paired-text relevance (legacy P1 path only), so this adapter claims no IU
+retrieval score.
+
+- **Splits come from files, never the raw field.** In the pinned release
+  every IU row of `radiology_val.json` carries `split='train'`; the
+  adapter assigns train/validation/test by annotation-file membership
+  under the upstream `data/` layout and refuses duplicate ids and
+  cross-split `report_uid` overlap at load.
+- **Identifiers.** Annotation ids look like `CXR3030_IM-1405`;
+  `report_uid` is the first token (`CXR<n>`, the Open-i per-report uid).
+  The source collection was built with one study per patient
+  (Demner-Fushman et al., JAMIA 2016), so `report_uid` disjointness is
+  patient-level disjointness — inferred from that construction plus the
+  uid mapping, not from any patient identifier in the files (none
+  exists). Raw ids and both image refs (original order) are preserved.
+- **VQA is a separate resource.** `load_vqa` preserves raw answers
+  verbatim and buckets them explicitly as `yes`/`no`/`unknown`
+  (free-text/hedged/empty → `unknown`, never discarded or rewritten),
+  with loud join validation against the report-test file.
+- **Alignment pool stays separate.** The authors' 936-study alignment
+  (DPO preference) pool lies entirely inside the validation split;
+  `load_alignment_pool` exposes it with provenance and refuses any study
+  outside validation or touching test. It is never merged into canonical
+  train/test records.
+- **Metadata N/A is explicit.** IU annotations carry no age field and no
+  codebooks, so `age_min`/`age_max`/`codebook_source` are `None` — never
+  fabricated placeholders. `validate_dataset_spec` ties them: an
+  `age`-kind field requires bounds, a codebook requires a source, mixed
+  bounds are refused. FairVLMed's real `0/120` + FairCLIP source are
+  untouched.
+- **License posture.** The spec records NLM's FAQ statement (CC
+  BY-NC-ND 4.0 for the IU collection) *as the FAQ's statement* — Open-i
+  also shows per-image license info, so it is not encoded as settled
+  per-image law. NLM's requests (do not share outside the research
+  group; attribute and cite PMID 26133894) are recorded separately from
+  license terms. Project policy stays conservative: private gated
+  storage, no redistribution of originals or derived per-sample
+  artifacts, aggregates only.
+- **WP-β gate.** Image work starts only when (a) a PNG file decoder is
+  injected at the adapter seam (D21: m1 never imports `app`), and
+  (b) the operator has acknowledged the license terms + NLM requests
+  with a gated image store ready. Until then every image/label read
+  refuses by name.
+
+### WP-β1/β2 addendum (image pipeline + paired evaluator)
+
+- **Decoder (WP-β1).** `app.png_image.read_png_rgb` (Pillow, lazy import;
+  IU-Xray image users install it via `pip install .[s1]` — `pillow>=10` —
+  while unrelated datasets/workflows need neither Pillow nor this
+  decoder, and loads refuse by name when it is absent)
+  is wired through `build_adapter(file_decoder=...)` /
+  `FileImageProvider`. Deterministic contract: PNG header format must be
+  PNG; 32 MiB / 64 MP caps refuse before pixel decode; 8-bit modes only
+  (16-bit refused, never clipped); `convert("RGB")` semantics (gray
+  replicates, alpha discarded — never composited); payload is a
+  `DecodedPng` exposing `shape=(rows, cols, 3)`, `dtype="uint8"`. The
+  spec therefore declares the *decoded* layout `HWC`/3ch while stored
+  PNGs remain grayscale. Loads are confined to the provider root
+  (resolve + relative-to-root: `..`, absolute escapes, and symlink
+  escapes refuse); missing files/decoders refuse by name — there is no
+  fallback image. View identity stays opaque.
+- **Paired evaluator (WP-β2).** `m1.experiment.iu_paired` (+ CLI
+  `tools/iu_paired.py`) scores image→report retrieval with
+  operator-supplied vectors only (encoder identity is caller-declared
+  provenance): queries = test studies, corpus = **train reports only**,
+  validation/alignment-pool studies actively excluded. Three modes are
+  compared (first view / second view / mean of the two L2-normalized
+  views; `mean` requires both). Ordering is cosine, score-desc then
+  study-id-asc. Relevance is **verbatim-text twin retrieval** (the
+  query's own report is absent from the corpus by design), so
+  Recall@1/5/10, MRR@10, and median first-twin rank measure twin
+  retrieval — never gold-report retrieval, text-similarity quality, VQA
+  accuracy, or clinical validity. Every run records config, encoder id,
+  vector/record/corpus/query hashes, exclusions, twin disclosure, and
+  code revision; artifacts refuse to overwrite without `--force`.
+- **Still gated.** Real image ingestion waits on the license
+  acknowledgment + gated store (WP-α2 §7); no IU embeddings exist until
+  an encoder pass is authorized. VQA answers are never read by the
+  evaluator and must never tune retrieval or aggregation.
