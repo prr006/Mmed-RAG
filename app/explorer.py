@@ -31,9 +31,18 @@ from typing import Any, Mapping, Sequence
 from app import npz_image
 from app import png as pngmod
 from app.settings import Settings, load_settings
+from m1.dataset import FAIRVLMED, DatasetAdapter, build_adapter
+
+# ---------------------------------------------------------------------------
+# Spec-backed aliases (Phase 2 Stage 3). The single home for dataset facts
+# is the dataset spec in ``m1.dataset``; the names below are references, not
+# literals, so the decode contract stays byte-identical while the facts have
+# one owner. Code-table verification provenance lives in
+# ``FAIRVLMED.metadata.codebook_source`` (FairCLIP README, CVPR 2024).
+# ---------------------------------------------------------------------------
 
 #: The one image member of a FairVLMed NPZ (documented layout).
-IMAGE_MEMBER = "slo_fundus"
+IMAGE_MEMBER = FAIRVLMED.image.member
 
 #: Demographic members shown only on explicit request (sensitive fields).
 #: Keys are the stable API/JSON names (kept for compatibility); values in
@@ -41,42 +50,24 @@ IMAGE_MEMBER = "slo_fundus"
 #: order. The real Harvard-FairVLMed layout stores the marital field as
 #: ``maritalstatus`` (no underscore); the demo fixture writes
 #: ``marital_status`` — both are supported.
-META_MEMBERS: tuple[str, ...] = (
-    "age", "gender", "race", "ethnicity", "language", "marital_status",
+META_MEMBERS: tuple[str, ...] = tuple(
+    field.name for field in FAIRVLMED.metadata.fields
 )
 
-META_MEMBER_ALIASES: dict[str, tuple[str, ...]] = {
-    "age": ("age",),
-    "gender": ("gender",),
-    "race": ("race",),
-    "ethnicity": ("ethnicity",),
-    "language": ("language",),
-    "marital_status": ("maritalstatus", "marital_status"),
-}
+META_MEMBER_ALIASES: dict[str, tuple[str, ...]] = FAIRVLMED.metadata.aliases()
 
-#: Category-code translation verified against the dataset maintainers'
-#: authoritative data dictionary: Harvard-Ophthalmology-AI-Lab/FairCLIP
-#: (CVPR 2024, arXiv:2403.19949) README, section "Each NPZ file has the
-#: following fields" — the official schema for Harvard-FairVLMed, the
-#: 10,000-record dataset this application serves. Codes NOT listed here are
-#: NEVER guessed: they are preserved as raw integers and shown verbatim.
-FAIRVLMED_CODES: dict[str, dict[int, str]] = {
-    "gender": {0: "Female", 1: "Male"},
-    "race": {0: "Asian", 1: "Black", 2: "White"},
-    "ethnicity": {0: "non-Hispanic", 1: "Hispanic", -1: "Unknown"},
-    "language": {0: "English", 1: "Spanish", 2: "Other", -1: "Unknown"},
-    "marital_status": {
-        0: "Marriage or Partnered", 1: "Single", 2: "Divorced",
-        3: "Widowed", 4: "Legally Separated", -1: "Unknown",
-    },
-}
+#: Category-code translation, verified against the dataset maintainers'
+#: authoritative data dictionary — see ``FAIRVLMED.metadata.codebook_source``.
+#: Codes NOT listed here are NEVER guessed: they are preserved as raw
+#: integers and shown verbatim.
+FAIRVLMED_CODES: dict[str, dict[int, str]] = FAIRVLMED.metadata.codebooks()
 
 #: Plausible human age bounds used to VALIDATE age values (text or numeric)
 #: before display. Out-of-range or non-numeric values become explicit error
 #: entries quoting the recorded value — never silently coerced, never
 #: dropped. The dataset's own age distribution (60.9 ± 16.2 years, FairCLIP
 #: paper) sits well inside this window.
-AGE_MIN, AGE_MAX = 0, 120
+AGE_MIN, AGE_MAX = FAIRVLMED.metadata.age_min, FAIRVLMED.metadata.age_max
 
 
 def _validate_age(value: str | int | float) -> int | dict[str, str]:
@@ -246,8 +237,25 @@ def _finite_float(value: Any, *, what: str) -> float:
 class ExplorerService:
     """Lazy, thread-safe, read-only access to the frozen experiment assets."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        adapter: DatasetAdapter | None = None,
+    ) -> None:
         self.settings = settings if settings is not None else load_settings()
+        # Dataset abstraction (Phase 2 Stage 3): the adapter carries the
+        # spec; by default it is built for settings.dataset_id with this
+        # application's decode seams injected (D21 — m1 never imports app).
+        # Construction loads no artifacts — the lazy rule still holds.
+        if adapter is None:
+            adapter = build_adapter(
+                self.settings.dataset_id,
+                read_image=npz_image.read_image_member,
+                decode_metadata=decode_record_metadata,
+            )
+        self.adapter = adapter
+        self.spec = adapter.spec
         # Reentrant: an _ensure_* loader may call another (labels → records)
         # while holding the same lock on this thread.
         self._lock = threading.RLock()
@@ -398,7 +406,7 @@ class ExplorerService:
         return rankings
 
     def _load_rankings(self) -> dict[int, tuple[tuple[int, float, str], ...]]:
-        path = self._run_dir() / "rankings.jsonl"
+        path = self._run_dir() / self.spec.artifact_hints.rankings
         if not path.is_file():
             raise ExplorerUnavailable(
                 f"rankings.jsonl not found: {path} (set M1_APP_P2_RUN)"
@@ -500,11 +508,12 @@ class ExplorerService:
             if self._labels_attempted:
                 return self._corpus_labels, self._test_labels
             run = self._run_dir()
+            test_name = self.spec.artifact_hints.test_labels
             corpus = self._load_label_file(run / "corpus_labels.json", what="corpus_labels.json")
-            test = self._load_label_file(run / "test_labels.json", what="test_labels.json")
+            test = self._load_label_file(run / test_name, what=test_name)
             records = self._ensure_records()
             known = {rec.filename for rec in records}
-            for name, mapping in (("corpus_labels.json", corpus), ("test_labels.json", test)):
+            for name, mapping in (("corpus_labels.json", corpus), (test_name, test)):
                 if mapping is None:
                     continue
                 unknown = sorted(set(mapping) - known)
@@ -524,7 +533,7 @@ class ExplorerService:
         with self._lock:
             if self._summary_present:
                 return self._summary
-            path = self._run_dir() / "summary.json"
+            path = self._run_dir() / self.spec.artifact_hints.summary
             if path.is_file():
                 data = _read_json(path, what="P2 summary.json")
                 if not isinstance(data, dict):
@@ -704,8 +713,9 @@ class ExplorerService:
         return detail
 
     def ranking(self, row: int, *, k: int = 5, meta: bool = False) -> dict[str, Any]:
-        if k < 1 or k > 15:
-            raise ExplorerInvalid(f"k must be 1..15, got {k}")
+        k_max = self.spec.retrieval.k_store
+        if k < 1 or k > k_max:
+            raise ExplorerInvalid(f"k must be 1..{k_max}, got {k}")
         query = self.query_detail(row)          # validates: test row, known row
         rankings = self._ensure_rankings()
         entries = rankings.get(row)
@@ -741,7 +751,11 @@ class ExplorerService:
             "k": k,
             "stored": len(entries),
             "neighbors": neighbors,
-            "corpus": "training split (7,000 rows on the full dataset)",
+            "corpus": (
+                "training split ("
+                f"{self.spec.eval.expected_counts['train_images']:,} "
+                "rows on the full dataset)"
+            ),
         }
 
     # --------------------------------------------------------------- images
@@ -751,7 +765,8 @@ class ExplorerService:
         if not rec.path.is_file():
             raise ExplorerNotFound(f"image file for row {row} is missing: {rec.path}")
         try:
-            width, height, pixels = npz_image.read_image_member(rec.path, IMAGE_MEMBER)
+            # Adapter seam: member comes from the spec, reader is injected.
+            width, height, pixels = self.adapter.read_image(rec.path)
         except npz_image.ImageReadError as exc:
             raise ExplorerUnavailable(str(exc)) from None
         try:
@@ -773,9 +788,10 @@ class ExplorerService:
 
         Only reached through an explicit ``meta=1`` request — never part of
         the default view. See :func:`decode_record_metadata` for the
-        missing-vs-error and code-translation rules.
+        missing-vs-error and code-translation rules — the adapter holds that
+        decoder as an injected seam (Stage 3).
         """
-        return decode_record_metadata(rec.path)
+        return self.adapter.read_metadata(rec.path)
 
     def _label_for(self, rec: Record) -> int | None:
         corpus_labels, test_labels = self._ensure_labels()
@@ -829,7 +845,14 @@ class ExplorerService:
         stats: dict[str, Any] = {
             "records_total": len(records),
             "splits": splits,
-            "image": {"member": IMAGE_MEMBER, "dtype": "uint8", "dims": "664 x 512"},
+            "image": {
+                "member": self.spec.image.member,
+                "dtype": self.spec.image.dtype,
+                "dims": self.spec.image.dims,
+                # Stage 4: presentation description (additive) — lets the
+                # frontend describe images without hard-coding facts.
+                "description": self.spec.image.description,
+            },
         }
         if corpus_labels is not None:
             stats["label_distribution"] = {
@@ -867,10 +890,10 @@ class ExplorerService:
             "report_md": report_md,
             "provenance": provenance,
             "files": {
-                "rankings": str(run_dir / "rankings.jsonl"),
-                "summary": str(run_dir / "summary.json"),
+                "rankings": str(run_dir / self.spec.artifact_hints.rankings),
+                "summary": str(run_dir / self.spec.artifact_hints.summary),
                 "corpus_labels": str(run_dir / "corpus_labels.json"),
-                "test_labels": str(run_dir / "test_labels.json"),
+                "test_labels": str(run_dir / self.spec.artifact_hints.test_labels),
                 "report": str(run_dir / "report.md"),
                 "provenance": self.files["p2_provenance"],
             },
@@ -917,7 +940,7 @@ class ExplorerService:
             if root.is_dir():
                 candidates.extend(sorted(p for p in root.iterdir() if p.is_dir()))
         for candidate in candidates:
-            summary_path = candidate / "summary.json"
+            summary_path = candidate / self.spec.artifact_hints.summary
             if not summary_path.is_file():
                 continue
             data = _read_json(summary_path, what=f"P1 summary ({candidate})")
@@ -968,24 +991,38 @@ class ExplorerService:
                 "root": str(root),
                 "root_present": root.is_dir(),
                 "records_path": self.files["records_path"],
+                # Stage 4 (additive): spec-backed presentation facts the
+                # frontend renders instead of static dataset literals —
+                # identity, modality, licence, metadata-codebook source.
+                # Every pre-existing key above is unchanged.
+                "display_name": self.spec.display_name,
+                "modality": self.spec.modality,
+                "license": {
+                    "name": self.spec.license.name,
+                    "url": self.spec.license.url,
+                    "terms": self.spec.license.terms,
+                },
+                "codebook_source": self.spec.metadata.codebook_source,
             },
             "embeddings": {
                 "path": self.files["embeddings_path"],
                 "present": shape is not None,
                 "shape": list(shape) if shape else None,
-                "model": "RN50-CC12M (OpenCLIP)",
-                "precision": "FP32",
+                "model": self.spec.embedding.display_name,
+                "precision": self.spec.embedding.precision,
             },
             "retrieval": {
                 "backend": p2_block.get("backend") or "numpy",
-                "similarity": "cosine",
-                "k_stored": 15,
+                "similarity": self.spec.retrieval.similarity,
+                "k_stored": self.spec.retrieval.k_store,
                 "frozen": True,
-                "rankings_path": str(self._run_dir() / "rankings.jsonl"),
+                "rankings_path": str(
+                    self._run_dir() / self.spec.artifact_hints.rankings
+                ),
             },
             "p1": {"present": bool(p1.get("present"))},
             "p2": p2_block,
-            "limitations": LIMITATIONS,
+            "limitations": self.spec.research_notes,
             "counts": {"records": len(records), **{
                 SPLIT_LABELS[name]: len(self.split_rows(name))
                 for name in ("train", "validation", "test")
@@ -1023,18 +1060,6 @@ DISCLAIMER = (
 )
 
 #: Research limitations shown on the dashboard and About page — factual,
-#: drawn from the recorded P1/P2 design and the frozen baseline.
-LIMITATIONS: tuple[str, ...] = (
-    "Label-transfer kNN ranking is a research proxy, not a clinical diagnosis: "
-    "neighbour glaucoma labels describe the corpus, never the patient.",
-    "The reported AUROC (P2) measures how well frozen neighbour labels rank "
-    "glaucoma status — it is not diagnostic accuracy and no clinical claim "
-    "is made from it.",
-    "The retriever is the frozen pretrained OpenCLIP RN50-CC12M baseline with "
-    "precomputed embeddings: no fine-tuning, no clinical validation, no "
-    "reader study, no external dataset.",
-    "Single dataset (FairVLMed), single imaging modality (Slo fundus "
-    "photographs); validation-split results are unlabelled in this release.",
-    "Precomputed rankings are served as recorded — the application never "
-    "reruns retrieval, so it adds no new experimental results.",
-)
+#: drawn from the recorded P1/P2 design and the frozen baseline. Spec-backed
+#: (``research_notes``); kept as a module name for existing imports/tests.
+LIMITATIONS: tuple[str, ...] = FAIRVLMED.research_notes

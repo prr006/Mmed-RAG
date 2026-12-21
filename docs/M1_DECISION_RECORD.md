@@ -152,6 +152,8 @@ tertiary  : cost saving = 1 − k̄/K_max, reported but never traded against uti
 
 D30 accepted on review. **D31 accepted on review with two conditions, both implemented at S9-core:** (a) the stratified construction is documented in `m1/eval/partition.py` and §4.2; (b) labels are structurally prevented from reaching training — `TrainingSplit` carries ids only, `assert_label_free` refuses label-bearing payloads, and `ExperimentRunner` refuses any `LABEL_FREE_STAGES` run declaring `uses_labels=True`. S1 may still halt on the split gate (D28).
 
+**D34 (Phase 2 Stage 1 — dataset-fact ownership).** Dataset-specific facts (`SPLIT_ALIASES`, `RESERVED_SPLITS`, `EXPECTED_COUNTS`, `SUBGROUP_KEYS`, `EMBED_DIM`, `EMBED_DTYPE`, `EMBED_TOL`, `TEXT_COUNT`, `TEXT_CONTEXT_LEN`, `SUBSET_713`) now live in `m1/dataset/fairvlmed.py` as the frozen `FAIRVLMED: DatasetSpec`; `m1/config.py` re-exports them under their historical names with **identical values**, so every existing `from m1.config import …` keeps working and no call site changed. Protocol constants (K grid, γ/τ, α, seeds, fold counts, `PRIMARY_K`, training/evaluation constants) remain owned by `m1/config.py`. FairVLMed is the only registered dataset; `m1.dataset.REGISTRY` refuses unknown dataset ids by name (no silent default). Recorded because `m1/config.py`'s own rule requires an amendment for any diff to that file; pinned by gate `G-DATASET` (`m1/tests/test_dataset_spec.py`).
+
 ---
 
 ## 5. Missing controls identified in this review (all new, all cheap)

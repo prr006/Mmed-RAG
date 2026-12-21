@@ -23,7 +23,8 @@ WINDOWS_DEFAULTS: dict[str, str] = {
     "p1_run_dir": "",
 }
 
-#: Environment variable for each explorer knob (``demo_mode`` is boolean).
+#: Environment variable for each explorer knob (``demo_mode`` is boolean,
+#: ``dataset_id`` selects a registered dataset — Phase 2).
 EXPLORER_ENV: dict[str, str] = {
     "dataset_root": "M1_APP_DATASET_ROOT",
     "records_path": "M1_APP_RECORDS",
@@ -32,6 +33,7 @@ EXPLORER_ENV: dict[str, str] = {
     "p2_provenance": "M1_APP_P2_PROVENANCE",
     "p1_run_dir": "M1_APP_P1_RUN",
     "demo_mode": "M1_APP_DEMO",
+    "dataset_id": "M1_APP_DATASET",
 }
 
 
@@ -64,6 +66,10 @@ class Settings:
     p1_run_dir: str = ""
     #: Synthetic-fixture banner flag (tests and the local demo only).
     demo_mode: bool = False
+    #: Registered dataset this instance serves (Phase 2). Resolved through
+    #: ``m1.dataset.REGISTRY`` at service construction — an unknown id is
+    #: refused by name, never defaulted to another dataset.
+    dataset_id: str = "fairvlmed"
 
     @property
     def is_postgres(self) -> bool:
@@ -120,6 +126,9 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         explorer[field] = source.get(EXPLORER_ENV[field], default)
     explorer["demo_mode"] = _as_bool(
         EXPLORER_ENV["demo_mode"], source.get(EXPLORER_ENV["demo_mode"], "")
+    )
+    explorer["dataset_id"] = source.get(
+        EXPLORER_ENV["dataset_id"], defaults.dataset_id
     )
     settings = Settings(
         database_url=database_url,

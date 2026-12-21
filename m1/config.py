@@ -9,11 +9,19 @@ Provenance tags used throughout M1:
   [V] = verified by reading the released implementation
   [D] = derived by us (arithmetic on verified inputs)
   [H] = hypothesis, must be re-verified at S1 before any number depends on it
+
+Dataset facts (split spellings, expected counts, subgroup keys, the embedding
+binding, the 713 subset key) are owned by ``m1/dataset/fairvlmed.py`` and
+re-exported below under their historical names — values unchanged (D34,
+Phase 2 Stage 1). Protocol constants stay here; this file remains the
+single source of truth for the science.
 """
 
 from __future__ import annotations
 
 from typing import Final
+
+from m1.dataset.fairvlmed import FAIRVLMED
 
 # --------------------------------------------------------------------------- #
 # Splits. Values are exactly the strings observed in the released annotation
@@ -23,33 +31,17 @@ TRAIN: Final = "training"
 VAL: Final = "validation"
 TEST: Final = "test"
 
-SPLIT_ALIASES: Final[dict[str, str]] = {
-    "training": TRAIN,
-    "train": TRAIN,
-    "validation": VAL,
-    "val": VAL,
-    "test": TEST,
-}
+#: Values are exactly the strings observed in the released annotation files
+#: [V]; re-exported from the FairVLMed spec (D34), values unchanged.
+SPLIT_ALIASES: Final[dict[str, str]] = FAIRVLMED.splits.aliases
 
 #: D03 / K11 — ``validation`` is reserved. No M1 code path may consume it.
-RESERVED_SPLITS: Final[frozenset[str]] = frozenset({VAL})
+#: Re-exported from the FairVLMed spec (D34).
+RESERVED_SPLITS: Final[frozenset[str]] = FAIRVLMED.splits.reserved
 
 #: Counts the reconciliation at S2 must reproduce (§3 of the spec).
-EXPECTED_COUNTS: Final[dict[str, int]] = {
-    "train_images": 7000,
-    "val_images": 1000,
-    "test_images": 713,          # the 713-subset; the full test split is 2000 (D01)
-    "test_images_full": 2000,
-    "glaucoma_test_pos": 358,
-    "glaucoma_test_neg": 355,
-    "vqa_items": 4285,
-    "vqa_images": 711,
-    "vqa_yes": 3685,
-    "vqa_no": 577,
-    "vqa_noncanonical": 23,
-    "pairs_total": 2281,
-    "pairs_images": 909,
-}
+#: Re-exported from the FairVLMed spec (D34), values unchanged.
+EXPECTED_COUNTS: Final[dict[str, int]] = FAIRVLMED.eval.expected_counts
 
 # --------------------------------------------------------------------------- #
 # Retrieval / adaptive-k (D14, D15, D16, X3)
@@ -103,7 +95,8 @@ CANONICAL_ANSWERS: Final[frozenset[str]] = frozenset({"yes", "no"})
 
 #: Metadata columns we expect to be able to subgroup on (K07). ``None`` means
 #: "absent from the record", which is different from an explicit "unknown".
-SUBGROUP_KEYS: Final = ("race", "gender", "ethnicity", "language")
+#: Re-exported from the FairVLMed spec (D34), values unchanged.
+SUBGROUP_KEYS: Final = FAIRVLMED.eval.subgroup_keys
 
 
 # --------------------------------------------------------------------------- #
@@ -155,16 +148,18 @@ def guard_split(name: str, *, allow_val: bool = False) -> str:
 # --------------------------------------------------------------------------- #
 # S4 retrieval — appended under amendment A1 (S4 rev 3, D32). No constant above
 # this block is modified or removed. See docs/M1_DECISION_RECORD.md D32/D33.
+# (D34 / Phase 2 Stage 1: the dataset facts below are re-exported from
+# m1/dataset/fairvlmed.py; values unchanged.)
 # --------------------------------------------------------------------------- #
 RETRIEVAL_SCHEMA: Final = "m1.s4.run/1"   # retrieval manifest schema tag (§12)
-EMBED_DIM: Final = 1024                   # [V] both towers of RN50-CC12M
-EMBED_DTYPE: Final = "float32"            # image and text must agree (K16)
-EMBED_TOL: Final = 1e-5                   # |‖v‖ − 1| tolerance at load (spec S4)
-TEXT_COUNT: Final = 7000                  # P1 corpus = gpt4_summary of the train split
-TEXT_CONTEXT_LEN: Final = 77              # CLIP context window; asserted at S4.3a (§7.1)
+EMBED_DIM: Final = FAIRVLMED.embedding.dim          # [V] both towers of RN50-CC12M
+EMBED_DTYPE: Final = FAIRVLMED.embedding.dtype      # image and text must agree (K16)
+EMBED_TOL: Final = FAIRVLMED.embedding.tol          # |‖v‖ − 1| tolerance at load (spec S4)
+TEXT_COUNT: Final = FAIRVLMED.embedding.text_count  # P1 corpus = gpt4_summary of the train split
+TEXT_CONTEXT_LEN: Final = FAIRVLMED.embedding.context_len  # CLIP window; asserted at S4.3a (§7.1)
 RETR_KMAX: Final = 10                     # D18 ranking depth for R@10 / MRR@10;
                                           # distinct from K_MAX = 9 (D14 arm cap)
 RETR_DIAG_K: Final = (1, 5, 10)           # P@K / nDCG@K diagnostics (U3, non-endpoint)
 CHUNK_ROWS: Final = 512                   # peak score block 512 × N × 8 B (§10)
 RETR_THREADS: Final = 1                   # BLAS threads pinned for tie determinism
-SUBSET_713: Final = "report_bridge_713"   # D18 secondary key (U9); endpoint deferred (§17)
+SUBSET_713: Final = FAIRVLMED.eval.subset_endpoints[0]  # D18 key (U9); deferred (§17)

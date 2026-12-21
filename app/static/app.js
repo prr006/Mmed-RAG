@@ -47,6 +47,59 @@ async function api(path) {
   return res.json();
 }
 
+/* --------------------------------------------- dataset facts (Stage 4)
+   The dashboard payload is the single source for dataset identity, image
+   layout, modality, licence and embedding presentation facts — static
+   assets never state them. dashFacts() is a single-flight cache shared by
+   every surface so one fetch feeds hero, stats, footer, About and zoom. */
+let _dashFacts = null;
+let _dashFactsP = null;
+function dashFacts() {
+  if (_dashFacts) return Promise.resolve(_dashFacts);
+  if (!_dashFactsP) {
+    _dashFactsP = api("/api/dashboard")
+      .then((d) => { _dashFacts = d; return d; })
+      .catch((e) => { _dashFactsP = null; throw e; });
+  }
+  return _dashFactsP;
+}
+
+function datasetFacts(dash) {
+  const ds = (dash && dash.dataset) || {};
+  const lic = ds.license || {};
+  return {
+    name: ds.display_name || "",
+    modality: ds.modality || "",
+    license: { name: lic.name || "", url: lic.url || "", terms: lic.terms || "" },
+    codebook: ds.codebook_source || "",
+  };
+}
+
+function imageFacts(imgBlock) {
+  const img = imgBlock || {};
+  const dims = img.dims || "";
+  const description = img.description || "";
+  return {
+    dims,
+    dimsUI: String(dims).replace(" x ", "×"),
+    member: img.member || "",
+    dtype: img.dtype || "",
+    description,
+    palette: /grayscale/i.test(description) ? "grayscale" : "",
+  };
+}
+
+function modelFacts(dash) {
+  const em = (dash && dash.embeddings) || {};
+  const model = String(em.model || "");
+  const m = /^(.+?)\s*\((.+)\)$/.exec(model);
+  const core = m ? m[1] : model;
+  const family = m ? m[2] : "";
+  return { model, label: family ? `${family} ${core}` : core, precision: em.precision || "" };
+}
+
+const pluralModality = (m) => (!m ? "" : /s$/i.test(m) ? m : `${m}s`);
+
 /* ------------------------------------------------------- designed states */
 function skeleton(h = 180, extra = "") {
   return `<div class="skeleton" style="height:${h}px" ${extra} aria-hidden="true"></div>`;
@@ -166,6 +219,24 @@ function kvTable(rows) {
 
 const CATEGORICAL_META = new Set(["gender", "race", "ethnicity", "language", "marital_status"]);
 
+function metaSourcePhrase(dash) {
+  const f = datasetFacts(dash);
+  if (f.codebook) {
+    return f.name ? `${f.name} data dictionary (${f.codebook})` : `data dictionary (${f.codebook})`;
+  }
+  return f.name ? `${f.name} data dictionary` : "data dictionary";
+}
+
+/* fill every legend source token inside `rootEl` from the cached dashboard
+   (or fetch it once) — the generic phrase stays if the API is unreachable */
+function fillMetaSource(rootEl) {
+  const paint = (dash) => {
+    $$("[data-meta-source]", rootEl).forEach((el) => { el.textContent = metaSourcePhrase(dash); });
+  };
+  if (_dashFacts) paint(_dashFacts);
+  else dashFacts().then(paint).catch(() => { /* generic phrase stays */ });
+}
+
 function metaTable(meta) {
   const names = {
     age: "Age", gender: "Gender", race: "Race", ethnicity: "Ethnicity",
@@ -190,7 +261,7 @@ function metaTable(meta) {
   }).join("");
   return `<dl class="kv">${rows}</dl>
     <p class="faint meta-legend">Category names are translated from the official
-      FairVLMed data dictionary (the dataset maintainers' FairCLIP repository);
+      <span data-meta-source>data dictionary</span>;
       codes without a documented meaning are shown as raw codes. Age is validated
       as a number — never blindly coerced.</p>`;
 }
@@ -227,11 +298,15 @@ function closeModal() {
   if (modalCleanup) { modalCleanup(); modalCleanup = null; }
 }
 
-function openZoom(url, caption) {
+function openZoom(url, caption, dash) {
+  const im = imageFacts(dash && dash.dataset && dash.dataset.image);
+  const sub = im.dims
+    ? `<p class="modal-sub">${esc(String(im.dims).replace(" x ", " × "))}${im.palette ? ` ${esc(im.palette)}` : ""} photograph, exactly as stored.</p>`
+    : "";
   openModal(`
     <div class="modal-kicker">Full-size image</div>
     <h2>${esc(caption)}</h2>
-    <p class="modal-sub">664 × 512 grayscale photograph, exactly as stored.</p>
+    ${sub}
     <div class="modal-zoom"><img src="${esc(url)}" alt="${esc(caption)}"></div>
   `, { wide: true, label: `Image: ${caption}` });
 }
@@ -299,7 +374,7 @@ async function renderHome(root) {
           <a class="btn btn-primary" href="#/explore">Explore Eye Images</a>
           <a class="link-arrow" href="#/findings">Read the research findings →</a>
         </div>
-        <p class="hero-note">Read-only · real FairVLMed dataset · nothing is ever uploaded</p>
+        <p class="hero-note" id="hero-note"></p>
       </div>
       <div class="hero-visual is-empty" id="hero-visual" aria-hidden="false">
         <div class="hero-rings"></div>
@@ -359,18 +434,19 @@ async function renderHome(root) {
      never blanks the whole first impression */
   loadHomeStats();
   loadHero();
+  loadHeroNote();
 }
 
 async function loadHomeStats() {
   const host = $("#home-stats");
   if (!host) return;
   try {
-    const dash = await api("/api/dashboard");
+    const dash = await dashFacts();
     const c = dash.counts || {};
     const total = c.records ?? dash.dataset?.records_total;
     const train = c.Training ?? dash.dataset?.splits?.Training;
     const test = c.Test ?? dash.dataset?.splits?.Test;
-    const dims = dash.dataset?.image?.dims || "664 x 512";
+    const im = imageFacts(dash.dataset && dash.dataset.image);
     if (!host.isConnected) return;
     host.innerHTML = `
       <div class="stat"><div class="stat-num">${fmtInt(total)}<span class="stat-unit">images</span></div>
@@ -379,8 +455,8 @@ async function loadHomeStats() {
         <div class="stat-label">Training library</div></div>
       <div class="stat"><div class="stat-num">${fmtInt(test)}<span class="stat-unit">images</span></div>
         <div class="stat-label">Held out for testing</div></div>
-      <div class="stat"><div class="stat-num">${esc(String(dims).replace(" x ", "×"))}</div>
-        <div class="stat-label">Pixels · grayscale</div></div>`;
+      <div class="stat"><div class="stat-num">${im.dimsUI ? esc(im.dimsUI) : "—"}</div>
+        <div class="stat-label">Pixels · ${esc(im.palette || "image")}</div></div>`;
   } catch (err) {
     if (host.isConnected) {
       host.innerHTML = `<div class="stat" style="grid-column:1/-1">${
@@ -761,7 +837,9 @@ function paintViewer() {
       </div>
     </details>`;
 
-  const zoom = () => openZoom(d.image_url, d.filename);
+  const zoom = () => {
+    dashFacts().catch(() => null).then((dash) => openZoom(d.image_url, d.filename, dash));
+  };
   $("#ex-zoom").addEventListener("click", zoom);
   $("#ex-zoom").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); zoom(); }
@@ -786,6 +864,7 @@ function paintViewer() {
           <strong>the dataset’s recorded glaucoma label</strong> — an annotation
           carried in the dataset’s label files for research evaluation, not a
           clinical diagnosis of any person.</p>`;
+      fillMetaSource(body);
     });
   }
 }
@@ -939,6 +1018,7 @@ async function openMatch(row) {
                  the experiment afterwards. It is not a clinical diagnosis, and it
                  played no part in picking this match.</p>
             </div>` : ""}`;
+        fillMetaSource(body);
       } catch (err) {
         body.dataset.loaded = "";
         body.innerHTML = errorState(err.message, () => details.dispatchEvent(new Event("toggle")));
@@ -1058,8 +1138,8 @@ async function loadFlow() {
   if (!host) return;
   try {
     const stats = await api("/api/dataset/stats");
-    const test = stats.splits?.Test ?? "2,000";
-    const train = stats.splits?.Training ?? "7,000";
+    const test = stats.splits?.Test;
+    const train = stats.splits?.Training;
     if (!host.isConnected) return;
     host.innerHTML = `
       <div class="flow-step">
@@ -1360,21 +1440,15 @@ async function renderAbout(root) {
       <h2><span class="sec-idx">02 · Dataset</span>The images</h2>
       <p id="about-dataset">${skeleton(80)}</p>
       <ul>
-        <li><strong>FairVLMed</strong> retinal photographs in NPZ containers —
-            a <code>slo_fundus</code> image per record (grayscale), plus demographics
-            and a recorded glaucoma label used only for evaluation.</li>
-        <li>Licensed <strong>CC BY-NC-ND 4.0</strong>: local research use only —
-            no redistribution, no derivatives. Images never leave the machine through
-            this application; there are no upload endpoints.</li>
+        <li id="about-images">${skeleton(44)}</li>
+        <li id="about-license">${skeleton(44)}</li>
         <li>Demographics are sensitive: they stay hidden until you explicitly ask to
             see them, one record at a time.</li>
       </ul>
 
       <h2><span class="sec-idx">03 · Method</span>How the research works</h2>
       <ul>
-        <li><strong>Embed once.</strong> Every image is converted to a numeric
-            fingerprint offline with a pretrained vision model
-            (OpenCLIP RN50-CC12M, FP32). The application never runs the model.</li>
+        <li id="about-embed">${skeleton(44)}</li>
         <li><strong>Search by resemblance.</strong> Similarity is cosine distance over
             those fingerprints. The top matches for every test image were computed once
             during the study and frozen to disk.</li>
@@ -1430,17 +1504,53 @@ async function renderAbout(root) {
     const host = $("#about-dataset");
     if (host && host.isConnected) {
       const s = stats.splits || {};
+      const im = imageFacts(stats.image);
       host.innerHTML = `
         <strong>${fmtInt(stats.records_total)} retinal image records</strong> —
         ${fmtInt(s.Training)} training · ${fmtInt(s.Validation)} validation ·
         ${fmtInt(s.Test)} held-out test — each stored as
-        ${esc((stats.image && stats.image.dims) || "664 × 512")} grayscale pixels
-        under the <code>${esc((stats.image && stats.image.member) || "slo_fundus")}</code> key.`;
+        ${im.dims ? esc(im.dims) : "—"}${im.palette ? ` ${esc(im.palette)}` : ""} pixels
+        under the <code>${esc(im.member || "—")}</code> key.`;
     }
   } catch (err) {
     const host = $("#about-dataset");
     if (host) host.innerHTML = errorState(err.message, () => route(), { title: "Dataset summary unavailable" });
   }
+  loadAboutFacts();
+}
+
+/* identity / licence / embedding bullets — dashboard-backed (Stage 4) */
+async function loadAboutFacts() {
+  let d = null;
+  try {
+    d = await dashFacts();
+  } catch (err) {
+    const msg = `Dataset details unavailable (${err.message}).`;
+    ["#about-images", "#about-license", "#about-embed"].forEach((id) => {
+      const el = $(id);
+      if (el && el.isConnected) el.innerHTML = `<span class="muted">${esc(msg)}</span>`;
+    });
+    return;
+  }
+  const f = datasetFacts(d);
+  const im = imageFacts(d.dataset && d.dataset.image);
+  const mf = modelFacts(d);
+  const set = (id, html) => {
+    const el = $(id);
+    if (el && el.isConnected) el.innerHTML = html;
+  };
+  set("#about-images",
+    `<strong>${esc(f.name)}</strong> ${esc(pluralModality(f.modality))} in NPZ containers — ` +
+    `a <code>${esc(im.member)}</code> image per record${im.palette ? ` (${esc(im.palette)})` : ""}, ` +
+    `plus demographics and a recorded glaucoma label used only for evaluation.`);
+  set("#about-license",
+    `Licensed <strong>${esc(f.license.name)}</strong>: local research use only — ` +
+    `no redistribution, no derivatives. Images never leave the machine through ` +
+    `this application; there are no upload endpoints.`);
+  set("#about-embed",
+    `<strong>Embed once.</strong> Every image is converted to a numeric ` +
+    `fingerprint offline with a pretrained vision model ` +
+    `(${esc(mf.label)}, ${esc(mf.precision)}). The application never runs the model.`);
 }
 
 /* ------------------------------------------------------------------ boot */
@@ -1452,7 +1562,35 @@ function showDemoBanner() {
     instance are generated fixtures for interface testing — not the real experiment.`;
 }
 
+/* hero note — identity line filled from the dashboard; empty (never
+   wrong) when the API is unreachable */
+function loadHeroNote() {
+  const host = $("#hero-note");
+  if (!host) return;
+  dashFacts().then((d) => {
+    const name = datasetFacts(d).name;
+    if (host.isConnected && name) {
+      host.textContent = `Read-only · real ${name} dataset · nothing is ever uploaded`;
+    }
+  }).catch(() => { /* leave the note empty rather than name the wrong dataset */ });
+}
+
+/* footer dataset line — filled from the dashboard; empty (never wrong)
+   when the API is unreachable */
+function loadFootDataset() {
+  const host = $("#foot-dataset");
+  if (!host) return;
+  dashFacts().then((d) => {
+    const f = datasetFacts(d);
+    if (host.isConnected && f.name && f.license.name) {
+      host.textContent =
+        `Dataset: ${f.name}, ${f.license.name.replace(/ /g, "\u00a0")} — ${f.license.terms} `;
+    }
+  }).catch(() => { /* keep the generic footer */ });
+}
+
 (function boot() {
+  loadFootDataset();
   api("/api/health")
     .then((h) => {
       IS_DEMO = Boolean(h.demo);
