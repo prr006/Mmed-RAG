@@ -1,14 +1,25 @@
-/* MMed-RAG Retrieval Explorer — vanilla JS single-page frontend.
- *
- * Hash router, five views, explicit loading/empty/error states, no framework.
- * Every number rendered here comes from the /api endpoints (recorded files
- * only) — this file never computes a metric of its own.
- */
+/* ============================================================================
+   MMed-RAG — product experience
+   Four destinations: Home · Explore · Research Findings · About.
+
+   Principles:
+   - progressive disclosure: plain language first, technical detail on request;
+   - every number comes from the recorded artifacts via /api (never computed
+     here except trivial formatting);
+   - designed loading / empty / error states on every region;
+   - keyboard reachable, reduced-motion aware.
+   ========================================================================== */
 "use strict";
 
 /* ------------------------------------------------------------------ utils */
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* true when /api/health reports a synthetic demo instance — demo numbers are
+   then explicitly marked so fixture values can never read as research results */
+let IS_DEMO = false;
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => ({
@@ -16,16 +27,19 @@ function esc(value) {
   }[c]));
 }
 
+const fmtInt = (n) => (Number.isFinite(Number(n)) ? Number(n).toLocaleString("en-US") : "—");
+const fmtScore = (s) => (Number.isFinite(Number(s)) ? Number(s).toFixed(2) : String(s ?? "—"));
+
 async function api(path) {
   const res = await fetch(path, { headers: { Accept: "application/json" } });
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
+    let detail = `Request failed (HTTP ${res.status})`;
     try {
       const body = await res.json();
       if (body && body.detail != null) {
         detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
       }
-    } catch (_e) { /* non-JSON error body */ }
+    } catch (_e) { /* non-JSON body */ }
     const err = new Error(detail);
     err.status = res.status;
     throw err;
@@ -33,62 +47,52 @@ async function api(path) {
   return res.json();
 }
 
-function errorState(message, retry) {
+/* ------------------------------------------------------- designed states */
+function skeleton(h = 180, extra = "") {
+  return `<div class="skeleton" style="height:${h}px" ${extra} aria-hidden="true"></div>`;
+}
+
+function emptyState({ title, body, action = "" }) {
+  return `
+    <div class="state" role="status">
+      <div class="state-icon" aria-hidden="true"></div>
+      <h3>${esc(title)}</h3>
+      <p>${body ? esc(body) : ""}</p>
+      ${action}
+    </div>`;
+}
+
+function errorState(message, retry, { title = "Something didn’t load" } = {}) {
   const id = `err-${Math.random().toString(36).slice(2, 8)}`;
   const html = `
-    <div class="state error" id="${id}" role="alert">
-      <strong>Could not load this view.</strong>
-      <div class="mt-8">${esc(message)}</div>
-      <div class="state-actions">
-        <button class="btn small" data-retry type="button">Retry</button>
-      </div>
+    <div class="state state-error" id="${id}" role="alert">
+      <h3>${esc(title)}</h3>
+      <p>The application could not load this part of the page.</p>
+      <div class="err-detail">${esc(message)}</div>
+      ${retry ? `<button class="btn btn-quiet" data-retry type="button">Try again</button>` : ""}
     </div>`;
-  queueMicrotask(() => {
-    const node = document.getElementById(id);
-    if (node && retry) $("[data-retry]", node).addEventListener("click", retry);
-  });
+  if (retry) {
+    queueMicrotask(() => {
+      const node = document.getElementById(id);
+      const btn = node && $("[data-retry]", node);
+      if (btn) btn.addEventListener("click", retry);
+    });
+  }
   return html;
 }
 
-function emptyState(message) {
-  return `<div class="state">${esc(message)}</div>`;
-}
+const chipSplit = (split) => {
+  const s = String(split || "").toLowerCase();
+  const cls = s.startsWith("train") ? "training" : s.startsWith("valid") ? "validation" : "test";
+  const label = s.startsWith("train") ? "Training" : s.startsWith("valid") ? "Validation" : "Test";
+  return `<span class="chip chip-${cls}">${label}</span>`;
+};
 
-function skeletonBlock(height = 160) {
-  return `<div class="skeleton" style="height:${height}px" aria-hidden="true"></div>`;
-}
-
-function chipForSplit(split) {
-  const cls = String(split).toLowerCase().startsWith("train") ? "training"
-    : String(split).toLowerCase().startsWith("valid") ? "validation" : "test";
-  return `<span class="chip ${cls}">${esc(split)}</span>`;
-}
-
-function chipForLabel(label) {
-  if (label == null) return "";
-  return `<span class="chip label${label ? 1 : 0}">glaucoma ${label}</span>`;
-}
-
-function fmtScore(text) {
-  const n = Number(text);
-  if (!Number.isFinite(n)) return String(text);
-  return n.toFixed(6);
-}
-
-function scoreBar(score) {
-  const pct = Math.max(0, Math.min(100, score * 100));
-  return `
-    <div class="score-line" title="cosine similarity">
-      <div class="score-bar"><i style="width:${pct.toFixed(1)}%"></i></div>
-      <span class="score-value">${fmtScore(score)}</span>
-    </div>`;
-}
-
-/* ------------------------------------------------------- tiny markdown renderer */
+/* ----------------------------------------------- markdown (report appendix) */
 function renderMd(src) {
   const lines = String(src || "").split(/\r?\n/);
   const out = [];
-  let i = 0, paragraph = [], listOpen = false, codeOpen = false, codeBuf = [];
+  let i = 0, para = [], listOpen = false, codeOpen = false, buf = [];
 
   const inline = (text) => {
     let s = esc(text);
@@ -98,21 +102,18 @@ function renderMd(src) {
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" rel="noopener">$1</a>');
     return s;
   };
-  const flushPara = () => {
-    if (paragraph.length) { out.push(`<p>${inline(paragraph.join(" "))}</p>`); paragraph = []; }
-  };
+  const flushPara = () => { if (para.length) { out.push(`<p>${inline(para.join(" "))}</p>`); para = []; } };
   const flushList = () => { if (listOpen) { out.push("</ul>"); listOpen = false; } };
 
   while (i < lines.length) {
     const line = lines[i];
     if (codeOpen) {
-      if (line.trimStart().startsWith("```")) { out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`); codeBuf = []; codeOpen = false; }
-      else codeBuf.push(line);
+      if (line.trimStart().startsWith("```")) { out.push(`<pre><code>${esc(buf.join("\n"))}</code></pre>`); buf = []; codeOpen = false; }
+      else buf.push(line);
       i += 1; continue;
     }
     if (line.trimStart().startsWith("```")) { flushPara(); flushList(); codeOpen = true; i += 1; continue; }
 
-    // table block: header row + separator row
     if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
       flushPara(); flushList();
       const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
@@ -128,23 +129,19 @@ function renderMd(src) {
 
     const heading = /^(#{1,4})\s+(.*)$/.exec(line);
     if (heading) { flushPara(); flushList(); out.push(`<h${heading[1].length}>${inline(heading[2])}</h${heading[1].length}>`); i += 1; continue; }
-
     if (/^\s*>\s?/.test(line)) { flushPara(); flushList(); out.push(`<blockquote>${inline(line.replace(/^\s*>\s?/, ""))}</blockquote>`); i += 1; continue; }
-
     if (/^\s*[-*]\s+/.test(line)) {
       flushPara();
       if (!listOpen) { out.push("<ul>"); listOpen = true; }
       out.push(`<li>${inline(line.replace(/^\s*[-*]\s+/, ""))}</li>`);
       i += 1; continue;
     }
-
     if (!line.trim()) { flushPara(); flushList(); i += 1; continue; }
-
     flushList();
-    paragraph.push(line.trim());
+    para.push(line.trim());
     i += 1;
   }
-  if (codeOpen) out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`);
+  if (codeOpen) out.push(`<pre><code>${esc(buf.join("\n"))}</code></pre>`);
   flushPara(); flushList();
   return `<div class="md">${out.join("\n")}</div>`;
 }
@@ -161,23 +158,30 @@ function flatten(obj, prefix = "", rows = []) {
 }
 
 function kvTable(rows) {
-  return `<div class="table-wrap"><table class="data"><tbody>${
-    rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td class="${
-      typeof v === "string" && v.length > 40 ? "mono" : ""
-    }">${esc(typeof v === "object" ? JSON.stringify(v) : v)}</td></tr>`).join("")
-  }</tbody></table></div>`;
+  return `<dl class="kv">${rows.map(([k, v]) =>
+    `<dt>${esc(k)}</dt><dd class="${String(v).length > 42 ? "mono" : ""}">${
+      esc(typeof v === "object" ? JSON.stringify(v) : v)
+    }</dd>`).join("")}</dl>`;
+}
+
+function metaTable(meta) {
+  const names = {
+    age: "Age", gender: "Gender", race: "Race", ethnicity: "Ethnicity",
+    language: "Language", marital_status: "Marital status",
+  };
+  return kvTable(Object.entries(meta || {}).map(([k, v]) => [names[k] || k, v ?? "—"]));
 }
 
 /* ------------------------------------------------------------------ modal */
 let modalCleanup = null;
 
-function openModal(inner, { wide = false } = {}) {
+function openModal(inner, { wide = false, label = "Detail" } = {}) {
   closeModal();
   const root = $("#modal-root");
   const lastFocus = document.activeElement;
   root.innerHTML = `
     <div class="modal-backdrop">
-      <div class="modal${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-label="Detail">
+      <div class="modal${wide ? " modal-wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(label)}">
         <button class="modal-close" type="button" aria-label="Close dialog">×</button>
         ${inner}
       </div>
@@ -200,793 +204,1236 @@ function closeModal() {
   if (modalCleanup) { modalCleanup(); modalCleanup = null; }
 }
 
-function openLightbox(url, caption) {
+function openZoom(url, caption) {
   openModal(`
+    <div class="modal-kicker">Full-size image</div>
     <h2>${esc(caption)}</h2>
-    <div class="modal-sub">Original image, as stored in the dataset (664×512 grayscale).</div>
-    <div class="zoom-img"><img src="${esc(url)}" alt="${esc(caption)}"></div>
-  `, { wide: true });
+    <p class="modal-sub">664 × 512 grayscale photograph, exactly as stored.</p>
+    <div class="modal-zoom"><img src="${esc(url)}" alt="${esc(caption)}"></div>
+  `, { wide: true, label: `Image: ${caption}` });
 }
 
-/* ------------------------------------------------------------------ router */
+/* ---------------------------------------------------------------- router */
 const views = {
-  dashboard: renderDashboard,
-  explorer: renderExplorer,
-  evaluation: renderEvaluation,
-  dataset: renderDataset,
+  home: renderHome,
+  explore: renderExplore,
+  findings: renderFindings,
   about: renderAbout,
 };
 
+/* older bookmarks keep working */
+const LEGACY = { dashboard: "home", explorer: "explore", evaluation: "findings", dataset: "explore" };
+
 function currentView() {
-  const name = location.hash.replace(/^#\/?/, "");
-  return views[name] ? name : "dashboard";
+  let name = location.hash.replace(/^#\/?/, "");
+  if (LEGACY[name]) {
+    history.replaceState(null, "", `#/${LEGACY[name]}`);
+    name = LEGACY[name];
+  }
+  return views[name] ? name : "home";
 }
+
+let navTriggered = false;
 
 async function route() {
   const name = currentView();
   closeModal();
   $$("[data-nav]").forEach((a) => {
     if (a.dataset.nav === name) a.setAttribute("aria-current", "page");
-    else a.removeAttribute("aria-current");
+    else a.removeAttribute("aria-current", "page");
   });
   const root = $("#view-root");
-  root.innerHTML = skeletonBlock(240);
+  root.innerHTML = `<div style="padding: clamp(40px,8vh,90px) var(--page-x)">${skeleton(240)}</div>`;
   try {
     await views[name](root);
   } catch (err) {
-    root.innerHTML = errorState(err.message || String(err), () => route());
+    root.innerHTML = `<div style="padding: clamp(40px,8vh,90px) var(--page-x)">${
+      errorState(err.message || String(err), () => route(), { title: "This page could not load" })
+    }</div>`;
+  }
+  if (navTriggered) {
+    navTriggered = false;
+    window.scrollTo({ top: 0, behavior: "auto" });
+    $("#main").focus({ preventScroll: true });
   }
 }
 
-window.addEventListener("hashchange", () => { route(); });
+window.addEventListener("hashchange", () => { navTriggered = true; route(); });
 
-/* -------------------------------------------------------------- Dashboard */
-async function renderDashboard(root) {
-  const data = await api("/api/dashboard");
-  if (data.demo) showDemoBanner();
-
-  const splitRows = Object.entries(data.counts)
-    .filter(([k]) => k !== "records")
-    .map(([name, n]) => `<div class="bar-row"><span class="bar-label">${esc(name)}</span>
-      <div class="bar"><i style="width:${((n / data.counts.records) * 100).toFixed(1)}%"></i></div>
-      <span class="bar-val">${n}</span></div>`).join("");
-
-  const p2 = data.p2 || {};
-  const p1 = data.p1 || {};
-  const emb = data.embeddings || {};
-  const ret = data.retrieval || {};
-
+/* ============================================================== HOME ===== */
+async function renderHome(root) {
   root.innerHTML = `
-    <div class="page-head">
-      <h1>Experiment dashboard</h1>
-      <p>Overview of the frozen M1 retrieval experiment. Every figure below is read from
-      recorded artifacts — this application does not train, embed, rank, or evaluate anything.</p>
-    </div>
-
-    <div class="grid cols-3">
-      <section class="card">
-        <h2>Dataset <span class="sub">FairVLMed</span></h2>
-        <div class="stat-value">${esc(data.dataset.records_total)}<span class="unit">NPZ records</span></div>
-        <div class="stat-label">7,000 train · 1,000 validation · 2,000 test (full dataset)</div>
-        <div class="mt-8">${splitRows}</div>
-        <div class="stat-sub">Image: <code>slo_fundus</code>, 664×512 uint8 grayscale · root:
-          <span class="mono">${esc(data.dataset.root)}</span>
-          <span class="chip ${data.dataset.root_present ? "ok" : "warn"}">${data.dataset.root_present ? "present" : "missing"}</span>
+    <section class="hero">
+      <div class="hero-copy">
+        <span class="eyebrow">MMed-RAG · Medical image retrieval research</span>
+        <h1 class="display">Find the eyes that <em>look alike</em>.</h1>
+        <p class="hero-sub">
+          MMed-RAG is a research project about searching a large library of retinal
+          photographs. Choose an image, see the ones a frozen model finds visually
+          similar — and read exactly what the completed experiments did, and did not, show.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#/explore">Explore Eye Images</a>
+          <a class="link-arrow" href="#/findings">Read the research findings →</a>
         </div>
-        <p class="mt-8"><a href="#/dataset">Open Dataset Explorer →</a></p>
-      </section>
-
-      <section class="card">
-        <h2>Embedding model</h2>
-        <div class="stat-value" style="font-size:22px">RN50-CC12M</div>
-        <div class="stat-label">OpenCLIP RN50 pre-trained baseline · FP32 · precomputed once</div>
-        <dl class="kv mt-8">
-          <dt>Vector shape</dt><dd class="mono">${emb.shape ? esc(emb.shape.join(" × ")) : "header unavailable"}</dd>
-          <dt>File</dt><dd class="mono">${esc(emb.path)}</dd>
-          <dt>Status</dt><dd><span class="chip ${emb.present ? "ok" : "warn"}">${emb.present ? "present" : "not found"}</span></dd>
-        </dl>
-        <div class="stat-sub">No fine-tuning is performed by this application; embeddings are read-only inputs.</div>
-      </section>
-
-      <section class="card">
-        <h2>Retrieval backend</h2>
-        <div class="stat-value" style="font-size:22px">${esc(ret.backend)}</div>
-        <div class="stat-label">cosine similarity · top-15 neighbours · frozen rankings</div>
-        <dl class="kv mt-8">
-          <dt>Rankings file</dt><dd class="mono">${esc(ret.rankings_path)}</dd>
-          <dt>Mode</dt><dd><span class="chip ok">precomputed — never rerun</span></dd>
-        </dl>
-        <div class="stat-sub">The explorer serves <code>rankings.jsonl</code> exactly as recorded;
-        no query vector is ever scored at request time.</div>
-      </section>
-
-      <section class="card">
-        <h2>P1 — image→text retrieval</h2>
-        ${p1.present
-          ? `<div class="stat-value" style="font-size:20px">Recorded report</div>
-             <div class="stat-label">Frozen P1 summary found</div>
-             <p class="mt-8"><a href="#/evaluation">Open Evaluation →</a></p>`
-          : `<div class="stat-value" style="font-size:20px">No report found</div>
-             <div class="stat-label">No P1 <code>summary.json</code> discovered under the artifact root —
-             this page never fabricates metrics.</div>`}
-      </section>
-
-      <section class="card">
-        <h2>P2 — glaucoma kNN label transfer</h2>
-        ${p2.present ? `
-          <div class="stat-value">${Number(p2.auroc).toFixed(6)}<span class="unit">AUROC</span></div>
-          <div class="stat-label">${esc(p2.n_queries)} held-out test queries · backend ${esc(p2.backend || "—")} ·
-            ${esc(p2.ranked_queries)} ranked</div>
-          <div class="stat-sub">Ranking quality of neighbour-label transfer — <strong>not</strong> diagnostic accuracy.</div>
-          <p class="mt-8"><a href="#/evaluation">Open Evaluation →</a></p>`
-        : `<div class="stat-value" style="font-size:20px">Summary not found</div>
-           <div class="stat-label">P2 <code>summary.json</code> missing — nothing is shown rather than guessed.</div>`}
-      </section>
-
-      <section class="card">
-        <h2>Research limitations</h2>
-        <ul style="margin:6px 0 0; padding-left:18px; font-size:13.5px; color:#273244">
-          ${(data.limitations || []).map((l) => `<li style="margin-bottom:6px">${esc(l)}</li>`).join("")}
-        </ul>
-        <p class="mt-8"><a href="#/about">About &amp; Methodology →</a></p>
-      </section>
-    </div>
-
-    <section class="card mt-16">
-      <h2>Start here</h2>
-      <div class="grid cols-3">
-        <div><strong><a href="#/explorer">Retrieval Explorer</a></strong>
-          <div class="muted" style="font-size:13px">Pick a held-out test image, inspect its frozen top-5 training neighbours.</div></div>
-        <div><strong><a href="#/evaluation">Evaluation</a></strong>
-          <div class="muted" style="font-size:13px">Recorded P1/P2 reports, provenance, and metric explanations.</div></div>
-        <div><strong><a href="#/dataset">Dataset Explorer</a></strong>
-          <div class="muted" style="font-size:13px">Splits, filename search, label distribution, previews.</div></div>
+        <p class="hero-note">Read-only · real FairVLMed dataset · nothing is ever uploaded</p>
       </div>
+      <div class="hero-visual is-empty" id="hero-visual" aria-hidden="false">
+        <div class="hero-rings"></div>
+        <div class="hero-eye" id="hero-eye"></div>
+        <svg class="sat-link" id="sat-links" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <div id="satellites"></div>
+      </div>
+    </section>
+
+    <section class="stat-strip" id="home-stats" aria-label="Dataset overview">
+      ${[1, 2, 3, 4].map(() => `<div class="stat"><div class="skeleton" style="height:64px" aria-hidden="true"></div></div>`).join("")}
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <span class="section-index">01</span>
+        <div>
+          <h2 class="section-title">How it works</h2>
+          <p class="section-sub">Three steps, no jargon required.</p>
+        </div>
+      </div>
+      <div class="how-grid">
+        <div class="how-step">
+          <span class="step-idx">STEP 01</span>
+          <h3>Pick an image</h3>
+          <p>Start with any photograph from the held-out set — images the research kept
+             aside specifically for testing.</p>
+        </div>
+        <div class="how-step">
+          <span class="step-idx">STEP 02</span>
+          <h3>See what looks alike</h3>
+          <p>The system searches a library of training images by visual resemblance and
+             shows the five closest matches, exactly as recorded during the study.</p>
+        </div>
+        <div class="how-step">
+          <span class="step-idx">STEP 03</span>
+          <h3>Read what the research showed</h3>
+          <p>Two completed experiments measured how useful this similarity search really
+             is — reported honestly, with their limits stated.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <span class="section-index">02</span>
+        <div>
+          <h2 class="section-title">A glimpse from the library</h2>
+          <p class="section-sub">Real retinal photographs from the held-out set.</p>
+        </div>
+        <a class="link-arrow" href="#/explore" style="margin-left:auto">Open the explorer →</a>
+      </div>
+      <div class="preview-strip" id="home-strip">${skeleton(90)}</div>
     </section>`;
+
+  /* dataset overview + hero + strip load independently so one failure
+     never blanks the whole first impression */
+  loadHomeStats();
+  loadHero();
 }
 
-/* --------------------------------------------------------------- Explorer */
+async function loadHomeStats() {
+  const host = $("#home-stats");
+  if (!host) return;
+  try {
+    const dash = await api("/api/dashboard");
+    const c = dash.counts || {};
+    const total = c.records ?? dash.dataset?.records_total;
+    const train = c.Training ?? dash.dataset?.splits?.Training;
+    const test = c.Test ?? dash.dataset?.splits?.Test;
+    const dims = dash.dataset?.image?.dims || "664 x 512";
+    if (!host.isConnected) return;
+    host.innerHTML = `
+      <div class="stat"><div class="stat-num">${fmtInt(total)}<span class="stat-unit">images</span></div>
+        <div class="stat-label">In the dataset</div></div>
+      <div class="stat"><div class="stat-num">${fmtInt(train)}<span class="stat-unit">images</span></div>
+        <div class="stat-label">Training library</div></div>
+      <div class="stat"><div class="stat-num">${fmtInt(test)}<span class="stat-unit">images</span></div>
+        <div class="stat-label">Held out for testing</div></div>
+      <div class="stat"><div class="stat-num">${esc(String(dims).replace(" x ", "×"))}</div>
+        <div class="stat-label">Pixels · grayscale</div></div>`;
+  } catch (err) {
+    if (host.isConnected) {
+      host.innerHTML = `<div class="stat" style="grid-column:1/-1">${
+        errorState(err.message, loadHomeStats, { title: "Dataset overview unavailable" })
+      }</div>`;
+    }
+  }
+}
+
+async function loadHero() {
+  const eyeHost = $("#hero-eye");
+  if (!eyeHost) return;
+  try {
+    const list = await api("/api/queries?limit=8");
+    const first = (list.items || [])[0];
+    if (!first) {
+      eyeHost.innerHTML = emptyState({ title: "No images available", body: "The dataset could not be read in this installation." });
+      return;
+    }
+    eyeHost.innerHTML = `<img src="/api/images/${first.row}?size=full" alt="Retinal photograph from the held-out set">`;
+    const visual = $("#hero-visual");
+    if (visual) visual.classList.remove("is-empty");
+
+    /* strip */
+    const strip = $("#home-strip");
+    if (strip && strip.isConnected) {
+      strip.innerHTML = list.items.slice(0, 8).map((it) => `
+        <a href="#/explore" data-row="${it.row}" aria-label="Open ${esc(it.filename)} in the explorer">
+          <img src="${esc(it.thumb_url)}" alt="" loading="lazy">
+        </a>`).join("");
+      $$("a[data-row]", strip).forEach((a) => a.addEventListener("click", () => {
+        ex.focusRow = Number(a.dataset.row);
+        ex.search = "";
+      }));
+    }
+
+    /* satellites = the recorded five most similar images */
+    try {
+      const ranking = await api(`/api/queries/${first.row}/ranking?k=5`);
+      renderSatellites(first, ranking.neighbors || []);
+    } catch (_e) {
+      /* no ranking recorded — the ring alone still reads well */
+    }
+  } catch (err) {
+    eyeHost.innerHTML = errorState(err.message, loadHero, { title: "Hero image unavailable" });
+  }
+}
+
+function renderSatellites(query, neighbors) {
+  const host = $("#satellites");
+  const links = $("#sat-links");
+  if (!host || !neighbors.length) return;
+  const angles = [-65, -32, 0, 32, 65];
+  const radius = 41;
+  const pos = angles.map((deg) => {
+    const r = (deg * Math.PI) / 180;
+    return { x: 50 + radius * Math.cos(r), y: 50 - radius * Math.sin(r) };
+  });
+  if (links) {
+    links.innerHTML = pos.map((p) =>
+      `<line x1="50" y1="50" x2="${p.x.toFixed(1)}" y2="${p.y.toFixed(1)}"/>`).join("");
+  }
+  host.innerHTML = neighbors.slice(0, 5).map((n, i) => `
+    <button class="satellite" type="button" data-row="${n.id}"
+      style="left:${pos[i].x}%; top:${pos[i].y}%"
+      title="Open the explorer · similar image ${i + 1}"
+      aria-label="Open similar image ${i + 1}, ${esc(n.filename)}, in the explorer">
+      <img src="${esc(n.thumb_url)}" alt="" loading="lazy">
+      <span class="sat-idx">0${i + 1}</span>
+    </button>`).join("");
+  $$(".satellite", host).forEach((btn) => btn.addEventListener("click", () => {
+    ex.focusRow = Number(btn.dataset.row);
+    ex.search = "";
+    location.hash = "#/explore";
+  }));
+}
+
+/* =========================================================== EXPLORE ===== */
 const ex = {
+  mode: "heldout",          // heldout | all
   search: "",
-  windowSize: 200,
-  offset: 0,
+  pageSize: 48,
   items: [],
   total: 0,
-  qi: -1,
-  ranking: null,
-  inflight: null,
-  listLoading: false,
+  selected: null,           // list item
+  detail: null,             // /api/records/{row}
+  ranking: null,            // /api/queries/{row}/ranking | null (no ranking)
+  focusRow: null,           // preselect requested from elsewhere
+  listAbort: null,
+  selAbort: null,
 };
 
-function exCounter() {
-  if (ex.qi < 0 || !ex.items.length) return "— / —";
-  return `${ex.offset + ex.qi + 1} / ${ex.total}`;
-}
+const exListPath = () => ex.mode === "heldout"
+  ? `/api/queries?search=${encodeURIComponent(ex.search)}&offset=0&limit=${ex.pageSize}`
+  : `/api/dataset?split=&search=${encodeURIComponent(ex.search)}&offset=0&limit=${ex.pageSize}`;
 
-async function renderExplorer(root) {
+async function renderExplore(root) {
   root.innerHTML = `
-    <div class="page-head">
-      <h1>Retrieval Explorer</h1>
-      <p>Select a held-out <strong>test</strong> image and inspect the precomputed top-5
-      <strong>training</strong> neighbours. Rankings are read from the frozen
-      <code>rankings.jsonl</code> — never recomputed.</p>
+    <header class="page-head">
+      <span class="eyebrow">Explore</span>
+      <h1 class="page-title">Choose an image.<br>See what looks alike.</h1>
+      <p class="page-deck">
+        Start with any image from the held-out test set. The frozen model shows the
+        five most similar images from the research library — results exactly as they
+        were recorded, never recomputed.
+      </p>
+    </header>
+
+    <div class="explore-toolbar">
+      <div class="segmented" role="group" aria-label="Choose which images to browse">
+        <button type="button" data-mode="heldout" aria-pressed="${ex.mode === "heldout"}">Held-out images</button>
+        <button type="button" data-mode="all" aria-pressed="${ex.mode === "all"}">Entire dataset</button>
+      </div>
+      <input class="field" id="ex-search" type="search" placeholder="Search by file name…"
+             value="${esc(ex.search)}" autocomplete="off" aria-label="Search images by file name">
+      <span class="explore-count" id="ex-count" aria-live="polite"></span>
     </div>
 
-    <div class="toolbar">
-      <label class="muted" for="ex-search" style="font-size:13.5px">Filename search</label>
-      <input class="search" id="ex-search" type="search" placeholder="e.g. data_00123" autocomplete="off">
-      <div class="spacer"></div>
-      <button class="btn" id="ex-prev" type="button" aria-label="Previous query">◀ Prev</button>
-      <strong id="ex-counter" aria-live="polite" style="min-width:96px; text-align:center">— / —</strong>
-      <button class="btn" id="ex-next" type="button" aria-label="Next query">Next ▶</button>
+    <div class="sheet-wrap">
+      <div id="ex-sheet" aria-label="Image browser">${skeleton(220)}</div>
+      <div class="sheet-more" id="ex-more"></div>
     </div>
 
-    <div class="query-layout">
-      <section class="card query-card" id="ex-query" aria-label="Selected query"></section>
-      <section class="card results-card" id="ex-results" aria-label="Retrieved neighbours"></section>
+    <div class="explore-stage" id="ex-stage">
+      <section aria-label="Selected image">
+        <div class="stage-label"><span class="num">2</span><h2>Your image</h2></div>
+        <div id="ex-viewer">${skeleton(300)}</div>
+      </section>
+      <section class="similar-panel" aria-label="Similar images">
+        <div class="stage-label"><span class="num">3</span><h2>Visually similar images</h2></div>
+        <p class="similar-intro">
+          Retrieved because their frozen embeddings are the <strong>nearest neighbours</strong>
+          of your image in the training library — the five closest by cosine similarity,
+          recorded once at evaluation time and never recomputed. Each card shows the
+          similarity score, the stored research label where one exists, and whether that
+          label agrees with your image's.
+        </p>
+        <div id="ex-similar">${skeleton(300)}</div>
+        <div class="callout">
+          <strong>What this comparison shows — and what it cannot</strong>
+          <p>When a match carries the same stored label as your image, the frozen
+             similarity signal has grouped two like-labelled images — exactly the pattern
+             the Research Findings page measures across the whole test set. It cannot
+             establish that either image’s owner has any condition: these are research
+             annotations attached to images, not diagnoses, and one agreement on its own
+             proves nothing. Similarity is resemblance, never a diagnosis.</p>
+        </div>
+      </section>
     </div>`;
 
-  $("#ex-prev").addEventListener("click", () => exStep(-1));
-  $("#ex-next").addEventListener("click", () => exStep(1));
+  $$("[data-mode]", root).forEach((btn) => btn.addEventListener("click", () => {
+    if (ex.mode === btn.dataset.mode) return;
+    ex.mode = btn.dataset.mode;
+    $$("[data-mode]", root).forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === ex.mode)));
+    exLoad(true);
+  }));
+
   let debounce = null;
   $("#ex-search").addEventListener("input", (ev) => {
     clearTimeout(debounce);
     debounce = setTimeout(() => {
       ex.search = ev.target.value.trim();
-      ex.offset = 0;
-      exReload({ start: "first" });
-    }, 350);
+      exLoad(true);
+    }, 300);
   });
-  await exReload({ start: "first" });
-}
 
-async function exReload({ start = "first" } = {}) {
-  if (ex.inflight) ex.inflight.abort();
-  const ctrl = new AbortController();
-  ex.inflight = ctrl;
-  $("#ex-query").innerHTML = skeletonBlock(240);
-  $("#ex-results").innerHTML = skeletonBlock(240);
-  try {
-    const params = new URLSearchParams({
-      search: ex.search, offset: String(ex.offset), limit: String(ex.windowSize),
-    });
-    const list = await api(`/api/queries?${params}`);
-    if (ctrl.signal.aborted) return;
-    ex.total = list.total;
-    ex.items = list.items;
-    if (!list.items.length) ex.qi = -1;
-    else if (start === "last") ex.qi = list.items.length - 1;
-    else ex.qi = 0;
-    $("#ex-counter").textContent = exCounter();
-    if (ex.qi < 0) {
-      $("#ex-query").innerHTML = emptyState(
-        ex.search ? `No test query filename matches “${ex.search}”.` : "No test queries available."
-      );
-      $("#ex-results").innerHTML = emptyState("Nothing retrieved yet.");
-      return;
-    }
-    await exShow();
-  } catch (err) {
-    if (ctrl.signal.aborted || err.name === "AbortError") return;
-    $("#ex-query").innerHTML = errorState(err.message, () => exReload({ start }));
-    $("#ex-results").innerHTML = "";
+  if (ex.items.length && !ex.focusRow) {
+    paintSheet();
+    if (ex.selected) showSelection(ex.selected.row);
+    else exLoad(true);
+  } else {
+    await exLoad(true);
   }
 }
 
-async function exShow() {
-  const item = ex.items[ex.qi];
-  if (!item) return;
-  $("#ex-counter").textContent = exCounter();
+async function exLoad(reset) {
+  if (ex.listAbort) ex.listAbort.abort();
+  const ctrl = new AbortController();
+  ex.listAbort = ctrl;
+  const sheet = $("#ex-sheet");
+  if (!sheet) return;
+  if (reset) {
+    sheet.innerHTML = skeleton(220);
+    $("#ex-more").innerHTML = "";
+  }
+  try {
+    const list = await api(exListPath());
+    if (ctrl.signal.aborted) return;
+    ex.total = list.total;
+    ex.items = list.items || [];
+    paintSheet();
+    paintCount();
 
-  // Query card (data already in hand from the list).
-  $("#ex-query").innerHTML = `
-    <div class="role">Held-out test query</div>
-    <h2>${esc(item.filename)}</h2>
-    <div class="meta-row" style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px">
-      ${chipForSplit(item.split)}
-      <span class="chip mono">row ${item.row}</span>
-      ${item.ranked ? '<span class="chip ok">ranking recorded</span>' : '<span class="chip warn">no ranking</span>'}
-    </div>
-    <div class="thumb-frame" data-full="/api/images/${item.row}?size=full" tabindex="0" role="button"
-         aria-label="Enlarge query image ${esc(item.filename)}">
-      <img src="${esc(item.thumb_url)}" alt="Fundus image for query ${esc(item.filename)}" loading="lazy">
-      <span class="zoom-hint">click to enlarge</span>
-    </div>
-    <p class="muted" style="font-size:12.5px; margin-bottom:0">
-      Query image is shown for orientation only; retrieval used its precomputed embedding.
-    </p>`;
-  wireThumbFrames($("#ex-query"));
+    const focus = ex.focusRow;
+    ex.focusRow = null;
+    if (focus != null) {
+      let hit = ex.items.find((it) => it.row === focus);
+      if (!hit && ex.mode === "heldout") {
+        /* this image lives in the training library — browse the whole dataset
+           so the selected image is visible in the sheet */
+        ex.mode = "all";
+        $$("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === "all")));
+        ex.focusRow = focus;
+        return exLoad(true);
+      }
+      showSelection(focus, hit || null);
+    } else if (reset && ex.items.length) {
+      showSelection(ex.items[0].row, ex.items[0]);
+    } else if (!ex.items.length) {
+      ex.selected = null; ex.detail = null; ex.ranking = null;
+      paintViewer(); paintSimilar();
+    }
+  } catch (err) {
+    if (ctrl.signal.aborted || err.name === "AbortError") return;
+    sheet.innerHTML = errorState(err.message, () => exLoad(reset), { title: "The image browser could not load" });
+  }
+}
 
-  if (!item.ranked) {
-    $("#ex-results").innerHTML = emptyState(
-      "The frozen run has no recorded ranking for this query."
+function paintCount() {
+  const el = $("#ex-count");
+  if (!el) return;
+  if (!ex.total) { el.textContent = "No images"; return; }
+  el.textContent = `${fmtInt(ex.items.length)} of ${fmtInt(ex.total)} shown`;
+}
+
+function paintSheet() {
+  const sheet = $("#ex-sheet");
+  if (!sheet) return;
+  if (!ex.items.length) {
+    sheet.innerHTML = emptyState({
+      title: ex.search ? "No matches" : "No images here",
+      body: ex.search
+        ? `Nothing in this collection matches “${ex.search}”.`
+        : "This collection is empty in the current installation.",
+    });
+    $("#ex-more").innerHTML = "";
+    return;
+  }
+  sheet.innerHTML = `<div class="sheet">${ex.items.map((it, i) => `
+    <button class="sheet-cell" type="button" data-row="${it.row}"
+      aria-pressed="${ex.selected && ex.selected.row === it.row}"
+      aria-label="Select image ${esc(it.filename)}">
+      <img src="${esc(it.thumb_url)}" alt="" loading="lazy">
+      <span class="cell-idx">${String(i + 1).padStart(2, "0")}</span>
+    </button>`).join("")}</div>`;
+
+  $$(".sheet-cell", sheet).forEach((cell) =>
+    cell.addEventListener("click", () => showSelection(Number(cell.dataset.row))));
+
+  const more = $("#ex-more");
+  if (ex.items.length < ex.total) {
+    more.innerHTML = `<button class="btn btn-quiet" id="ex-showmore" type="button">Show more images</button>`;
+    $("#ex-showmore").addEventListener("click", exLoadMore);
+  } else {
+    more.innerHTML = "";
+  }
+}
+
+async function exLoadMore() {
+  const btn = $("#ex-showmore");
+  if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
+  try {
+    const offset = ex.items.length;
+    const path = ex.mode === "heldout"
+      ? `/api/queries?search=${encodeURIComponent(ex.search)}&offset=${offset}&limit=${ex.pageSize}`
+      : `/api/dataset?split=&search=${encodeURIComponent(ex.search)}&offset=${offset}&limit=${ex.pageSize}`;
+    const list = await api(path);
+    ex.items = ex.items.concat(list.items || []);
+    paintSheet();
+    paintCount();
+  } catch (err) {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Show more images";
+      btn.title = err.message;
+    }
+  }
+}
+
+async function showSelection(row, item = null) {
+  ex.selected = item || (ex.selected && ex.selected.row === row ? ex.selected : { row, filename: `image #${row}`, thumb_url: `/api/images/${row}?size=thumb`, split: item ? item.split : "" });
+  ex.detail = null;
+  ex.ranking = undefined; // undefined = loading, null = none recorded
+  ex.selError = null;
+  ex.rankingError = null;
+
+  $$(".sheet-cell").forEach((c) =>
+    c.setAttribute("aria-pressed", String(Number(c.dataset.row) === row)));
+
+  paintViewer();
+  paintSimilar();
+
+  if (ex.selAbort) ex.selAbort.abort();
+  const ctrl = new AbortController();
+  ex.selAbort = ctrl;
+
+  try {
+    /* meta=1: the stored research label (for agreement with matches) and the
+       demographic fields — the latter are rendered only inside the disclosure */
+    const detail = await api(`/api/records/${row}?meta=1`);
+    if (ctrl.signal.aborted) return;
+    ex.detail = detail;
+    ex.selected = { ...ex.selected, ...detail };
+    paintViewer();
+  } catch (err) {
+    if (ctrl.signal.aborted) return;
+    ex.detail = { error: err.message };
+    ex.selError = err.message;
+    ex.ranking = null;
+    paintViewer();
+    paintSimilar();
+    return;
+  }
+
+  try {
+    const ranking = await api(`/api/queries/${row}/ranking?k=5`);
+    if (ctrl.signal.aborted) return;
+    ex.ranking = ranking;
+  } catch (err) {
+    if (ctrl.signal.aborted) return;
+    ex.ranking = null; // 404 → no recorded ranking; anything else → an error state
+    if (err.status !== 404) ex.rankingError = err.message;
+  }
+  paintSimilar();
+}
+
+function paintViewer() {
+  const host = $("#ex-viewer");
+  if (!host) return;
+  if (!ex.selected) {
+    host.innerHTML = emptyState({ title: "Choose an image", body: "Pick any image from the sheet above to begin." });
+    return;
+  }
+  if (ex.detail && ex.detail.error) {
+    host.innerHTML = errorState(ex.detail.error, () => showSelection(ex.selected.row, ex.selected), { title: "This image could not be opened" });
+    return;
+  }
+  if (!ex.detail) {
+    host.innerHTML = skeleton(300);
+    return;
+  }
+  const d = ex.detail;
+  const testBadge = d.is_test_query ? `<span class="chip chip-accent">Held-out test image</span>` : "";
+  const labelChip = d.glaucoma_label != null
+    ? `<span class="chip ${d.glaucoma_label === 1 ? "chip-accent" : ""}" title="Stored research label on this record — not a diagnosis">stored label: ${d.glaucoma_label === 1 ? "glaucoma" : "no glaucoma"}</span>`
+    : "";
+  host.innerHTML = `
+    <div class="frame">
+      <div class="frame-img" id="ex-zoom" role="button" tabindex="0"
+           aria-label="View ${esc(d.filename)} full size">
+        <img src="${esc(d.image_url)}" alt="Retinal photograph ${esc(d.filename)}">
+      </div>
+      <div class="frame-meta">
+        <span class="filename">${esc(d.filename)}</span>
+        ${chipSplit(d.split)}
+        ${testBadge}
+        ${labelChip}
+        <span class="meta-spacer"></span>
+        <button class="btn btn-quiet btn-sm" type="button" id="ex-zoom-btn">Zoom</button>
+      </div>
+      <span class="corner-b" aria-hidden="true"></span>
+    </div>
+
+    <details class="disclose">
+      <summary>More information</summary>
+      <div class="disclose-body" id="ex-more-info"></div>
+    </details>
+
+    <details class="disclose">
+      <summary>Technical details</summary>
+      <div class="disclose-body">
+        ${kvTable([
+          ["Row in dataset", d.row],
+          ["Split (internal)", d.split],
+          ["Image endpoint", d.image_url],
+          ["Similarity search", d.is_test_query ? "recorded for this image" : "only recorded for held-out test images"],
+        ])}
+      </div>
+    </details>`;
+
+  const zoom = () => openZoom(d.image_url, d.filename);
+  $("#ex-zoom").addEventListener("click", zoom);
+  $("#ex-zoom").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); zoom(); }
+  });
+  $("#ex-zoom-btn").addEventListener("click", zoom);
+
+  /* progressive disclosure: demographics render only when this section is
+     opened — they are never part of the main view (fetched once with the
+     record so opening is instant) */
+  const moreDetails = $$(".disclose", host)[0];
+  if (moreDetails) {
+    moreDetails.addEventListener("toggle", () => {
+      if (!moreDetails.open) return;
+      const body = $("#ex-more-info");
+      if (body.dataset.loaded) return;
+      body.dataset.loaded = "1";
+      body.innerHTML = `
+        ${d.metadata ? metaTable(d.metadata) : `<p class="muted" style="margin-top:0">No demographic fields recorded for this image.</p>`}
+        <p class="faint" style="font-size:12.5px;margin-bottom:0">
+          Demographic fields are sensitive: they appear only in this section and
+          never in the main view. The stored label shown above is a research
+          annotation on the record — not a diagnosis.</p>`;
+    });
+  }
+}
+
+function paintSimilar() {
+  const host = $("#ex-similar");
+  if (!host) return;
+  if (!ex.selected) {
+    host.innerHTML = emptyState({ title: "Nothing to compare yet", body: "Select an image to see its nearest matches." });
+    return;
+  }
+  if (ex.ranking === undefined) { host.innerHTML = skeleton(300); return; }
+  if (ex.selError || ex.rankingError) {
+    host.innerHTML = errorState(
+      ex.selError || ex.rankingError,
+      () => showSelection(ex.selected.row, ex.selected),
+      { title: "Similar images could not be loaded" },
     );
     return;
   }
 
-  $("#ex-results").innerHTML = `
-    <div class="results-head">
-      <h2>Top-5 retrieved neighbours</h2>
-      <span class="sub">training corpus · cosine similarity · served as recorded</span>
-    </div>
-    ${skeletonBlock(220)}`;
-
-  if (ex.inflight) ex.inflight.abort();
-  const ctrl = new AbortController();
-  ex.inflight = ctrl;
-  try {
-    const ranking = await api(`/api/queries/${item.row}/ranking?k=5`);
-    if (ctrl.signal.aborted) return;
-    ex.ranking = ranking;
-    const grid = ranking.neighbors.map((n) => `
-      <button class="neighbor" type="button" data-row="${n.id}"
-              aria-label="Open detail for neighbour rank ${n.rank}, ${esc(n.filename)}">
-        <span class="rank">#${n.rank}</span>
-        <span class="thumb-frame" style="cursor:default">
-          <img src="${esc(n.thumb_url)}" alt="Fundus image ${esc(n.filename)}" loading="lazy">
-        </span>
-        <span class="filename">${esc(n.filename)}</span>
-        ${scoreBar(n.score)}
-        <span class="meta-row">${chipForSplit(n.split)}<span class="chip mono">id ${n.id}</span></span>
-      </button>`).join("");
-    $("#ex-results").innerHTML = `
-      <div class="results-head">
-        <h2>Top-5 retrieved neighbours</h2>
-        <span class="sub">training corpus · cosine similarity · served as recorded</span>
-      </div>
-      <div class="neighbor-grid">${grid}</div>
-      <p class="muted mt-16" style="font-size:12.5px; margin-bottom:0">
-        Click a neighbour for detail. Scores are the recorded cosine similarities
-        (full stored precision); the bar is a visual aid only.
-      </p>`;
-    $$(".neighbor", $("#ex-results")).forEach((btn) => {
-      btn.addEventListener("click", () => openNeighborDetail(Number(btn.dataset.row)));
+  if (ex.ranking === null) {
+    const isTest = ex.detail && ex.detail.is_test_query;
+    host.innerHTML = emptyState({
+      title: isTest ? "No recorded matches" : "Its neighbours were never recorded",
+      body: isTest
+        ? "The frozen run did not record neighbours for this particular image."
+        : "Similarity matches exist only for the held-out test images — this one is part "
+          + "of the training library that other images match against.",
+      action: isTest ? "" : `<button class="btn btn-quiet" id="ex-switch-heldout" type="button">Show held-out images</button>`,
     });
-  } catch (err) {
-    if (ctrl.signal.aborted || err.name === "AbortError") return;
-    $("#ex-results").innerHTML = errorState(err.message, () => exShow());
-  }
-}
-
-async function exStep(delta) {
-  if (ex.total === 0 || ex.qi < 0) return;
-  if (delta < 0) {
-    if (ex.qi > 0) { ex.qi -= 1; await exShow(); return; }
-    if (ex.offset > 0) {
-      ex.offset = Math.max(0, ex.offset - ex.windowSize);
-      await exReload({ start: "last" });
-    }
+    const sw = $("#ex-switch-heldout");
+    if (sw) sw.addEventListener("click", () => {
+      ex.mode = "heldout";
+      $$("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === "heldout")));
+      exLoad(true);
+    });
     return;
   }
-  if (ex.qi < ex.items.length - 1) { ex.qi += 1; await exShow(); return; }
-  if (ex.offset + ex.items.length < ex.total) {
-    ex.offset += ex.windowSize;
-    await exReload({ start: "first" });
+
+  const neighbors = ex.ranking.neighbors || [];
+  if (!neighbors.length) {
+    host.innerHTML = emptyState({ title: "No matches recorded", body: "This image has no neighbours in the frozen results." });
+    return;
   }
+  const queryLabel = ex.detail && ex.detail.glaucoma_label != null
+    ? ex.detail.glaucoma_label : null;
+  const labelText = (v) => (v === 1 ? "glaucoma" : "no glaucoma");
+
+  host.innerHTML = `<div class="sim-grid">${neighbors.map((n) => {
+    const nLabel = n.glaucoma_label != null ? n.glaucoma_label : null;
+    let labelLine = "";
+    if (nLabel != null && queryLabel != null) {
+      const agrees = nLabel === queryLabel;
+      labelLine = `
+        <span class="sim-labels">
+          <span class="tag-recorded">recorded: ${labelText(nLabel)}</span>
+          <span class="tag-agree ${agrees ? "agree" : "differ"}">${
+            agrees ? "agrees with your image" : "differs from your image"}</span>
+        </span>`;
+    } else if (nLabel != null) {
+      labelLine = `<span class="sim-labels"><span class="tag-recorded">recorded: ${labelText(nLabel)}</span></span>`;
+    }
+    return `
+    <button class="sim-card" type="button" data-row="${n.id}"
+      aria-label="Open match ${n.rank}: ${esc(n.filename)}${nLabel != null ? `, recorded ${labelText(nLabel)}` : ""}">
+      <span class="sim-img"><img src="${esc(n.thumb_url)}" alt="" loading="lazy"></span>
+      <span class="sim-body">
+        <span class="sim-rank">Match ${String(n.rank).padStart(2, "0")}
+          <span class="sim-score">similarity ${fmtScore(n.score)}</span></span>
+        <span class="sim-score-bar" aria-hidden="true"><i style="width:${Math.max(2, Math.min(100, Number(n.score) * 100)).toFixed(1)}%"></i></span>
+        <span class="sim-name">${esc(n.filename)}</span>
+        ${labelLine}
+      </span>
+    </button>`;
+  }).join("")}</div>`;
+
+  $$(".sim-card", host).forEach((card) =>
+    card.addEventListener("click", () => openMatch(Number(card.dataset.row))));
 }
 
-function wireThumbFrames(scope) {
-  $$(".thumb-frame[data-full]", scope).forEach((frame) => {
-    const open = () => {
-      const item = ex.items[ex.qi];
-      openLightbox(frame.dataset.full, item ? `Query image — ${item.filename}` : "Image");
-    };
-    frame.addEventListener("click", open);
-    frame.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(); }
-    });
-  });
-}
-
-async function openNeighborDetail(row) {
+async function openMatch(row) {
   const n = (ex.ranking && ex.ranking.neighbors || []).find((x) => x.id === row);
-  const query = ex.items[ex.qi];
+  const queryName = ex.selected ? (ex.selected.filename || "") : "";
+  const queryLabel = ex.detail && ex.detail.glaucoma_label != null
+    ? ex.detail.glaucoma_label : null;
+  const nLabel = n && n.glaucoma_label != null ? n.glaucoma_label : null;
+  const labelText = (v) => (v === 1 ? "glaucoma" : "no glaucoma");
+  let agreementChip = "";
+  if (nLabel != null && queryLabel != null) {
+    const agrees = nLabel === queryLabel;
+    agreementChip = `<span class="chip ${agrees ? "chip-ok" : ""}">label ${
+      agrees ? "agrees" : "differs"} with your image</span>`;
+  }
   openModal(`
-    <h2>${esc(n ? n.filename : `row ${row}`)}</h2>
-    <div class="modal-sub">
-      Retrieved neighbour #${n ? n.rank : "?"} for query
-      <strong>${esc(query ? query.filename : "")}</strong> · training corpus · not a diagnosis
+    <div class="modal-kicker">Similar image${n ? ` · match ${String(n.rank).padStart(2, "0")}` : ""}</div>
+    <h2>${esc(n ? n.filename : `Record #${row}`)}</h2>
+    <p class="modal-sub">
+      ${n ? chipSplit(n.split) : ""}
+      ${n ? `<span class="muted">visual similarity ${fmtScore(n.score)} to ${esc(queryName)}</span>` : ""}
+      ${nLabel != null ? `<span class="chip ${nLabel === 1 ? "chip-accent" : ""}">stored label: ${labelText(nLabel)}</span>` : ""}
+      ${agreementChip}
+    </p>
+    <div class="modal-zoom"><img src="/api/images/${row}?size=full" alt="Retinal photograph ${esc(n ? n.filename : `record ${row}`)}"></div>
+    <div class="callout callout-calm" style="margin-top:16px">
+      <strong>Why this image was retrieved</strong>
+      <p>${n ? `Its frozen embedding is among the five closest to ${esc(queryName)} in the
+         training library (cosine similarity, rank ${n.rank}, recorded once at evaluation
+         time — never recomputed).` : "It appeared in the recorded ranking for this image."}
+         ${nLabel != null ? `The stored label above is a research annotation used to measure
+         the experiment afterwards — not a diagnosis, and not what selected this match.` : ""}</p>
     </div>
-    <div class="zoom-img"><img src="/api/images/${row}?size=full" alt="Fundus image for row ${row}"></div>
-    <dl class="kv mt-16">
-      <dt>Filename</dt><dd class="mono">${esc(n ? n.filename : "—")}</dd>
-      <dt>Corpus id (row)</dt><dd>${row}</dd>
-      <dt>Split</dt><dd>${n ? esc(n.split) : "Training"}</dd>
-      <dt>Cosine similarity</dt><dd class="mono">${n ? esc(n.score_text) : "—"}</dd>
-      <dt>Rank in list</dt><dd>#${n ? n.rank : "—"}</dd>
-    </dl>
+
+    <details class="disclose">
+      <summary>More information</summary>
+      <div class="disclose-body" id="om-info"><p class="muted" style="margin-top:0">Loading…</p></div>
+    </details>
+    <details class="disclose">
+      <summary>Technical details</summary>
+      <div class="disclose-body">
+        ${kvTable([
+          ["Library row", row],
+          ["Similarity (full precision)", n ? n.score_text : "—"],
+          ["Source", "frozen rankings.jsonl"],
+        ])}
+      </div>
+    </details>
     <div class="modal-actions">
-      <button class="btn primary" id="nb-meta" type="button">Show demographics</button>
+      <button class="btn btn-quiet" type="button" id="om-close">Close</button>
     </div>
-    <div id="nb-meta-out" class="mt-16"></div>
-  `, { wide: true });
+  `, { wide: true, label: `Similar image ${n ? n.filename : row}` });
 
-  $("#nb-meta").addEventListener("click", async () => {
-    const out = $("#nb-meta-out");
-    out.innerHTML = skeletonBlock(120);
-    try {
-      const detail = await api(`/api/records/${row}?meta=1`);
-      const meta = detail.metadata || {};
-      out.innerHTML = `
-        <div class="card" style="box-shadow:none">
-          <h3>Demographics <span class="sub">sensitive fields — shown only on request</span></h3>
-          ${kvTable(Object.entries(meta))}
-          ${detail.glaucoma_label != null
-            ? `<p class="mt-8">${chipForLabel(detail.glaucoma_label)}
-               <span class="muted" style="font-size:12.5px"> dataset label for this corpus image —
-               it describes the stored record, not a diagnosis of anyone.</span></p>` : ""}
-        </div>`;
-      $("#nb-meta").disabled = true;
-    } catch (err) {
-      out.innerHTML = errorState(err.message, () => $("#nb-meta").click());
-    }
-  });
-}
+  const extra = $("#om-close");
+  if (extra) extra.addEventListener("click", closeModal);
 
-/* ------------------------------------------------------------- Evaluation */
-async function renderEvaluation(root) {
-  const data = await api("/api/evaluation");
-  const p2 = data.p2 || {};
-  const p1 = data.p1 || {};
-
-  const p2Body = p2.present ? `
-    <div class="grid cols-3" style="margin-bottom:14px">
-      <div>
-        <div class="stat-value">${Number(p2.auroc).toFixed(6)}<span class="unit">AUROC</span></div>
-        <div class="stat-label">P2 glaucoma kNN label-transfer ranking quality</div>
-      </div>
-      <div>
-        <div class="stat-value">${esc(p2.n_queries)}<span class="unit">test queries</span></div>
-        <div class="stat-label">held-out set, 7,000-image corpus</div>
-      </div>
-      <div>
-        <div class="stat-value" style="font-size:22px">${esc(p2.backend || "—")}</div>
-        <div class="stat-label">recorded ranking backend</div>
-      </div>
-    </div>
-
-    <dl class="kv">
-      <dt>Plan digest</dt><dd class="mono">${esc(p2.plan_digest || "—")}</dd>
-      <dt>Rankings SHA-256</dt><dd class="mono">${esc(p2.rankings_sha256 || "—")}</dd>
-      <dt>Summary schema</dt><dd class="mono">${esc(p2.schema || "—")}</dd>
-      <dt>Report</dt><dd class="mono">${esc((p2.files || {}).report || "—")}</dd>
-      <dt>Provenance</dt><dd class="mono">${esc((p2.files || {}).provenance || "—")}</dd>
-    </dl>
-
-    ${p2.consistency ? (p2.consistency.performed ? `
-      <p class="mt-8"><span class="chip ok">metric consistency verified</span>
-        <span class="muted" style="font-size:12.5px"> AUROC recomputed from rankings + labels =
-        ${Number(p2.consistency.recomputed_auroc).toFixed(6)} = reported value
-        (abs diff ${p2.consistency.abs_diff}, k=${p2.consistency.k}).</span></p>`
-      : `<p class="mt-8"><span class="chip warn">consistency check skipped</span>
-        <span class="muted" style="font-size:12.5px"> ${esc(p2.consistency.reason || "")}</span></p>`) : ""}
-
-    ${p2.report_md ? `<h3 class="mt-16">Recorded report</h3>${renderMd(p2.report_md)}` : ""}
-
-    ${p2.provenance ? `
-      <h3 class="mt-16">Provenance <span class="sub">read verbatim, never modified</span></h3>
-      ${kvTable(flatten(p2.provenance).map(([k, v]) => [k, v]))}` : ""}
-  ` : `
-    ${emptyState("P2 summary.json not found — nothing is displayed rather than estimated.")}
-    <p class="muted mt-8" style="font-size:13px">Expected files:
-      <span class="mono">${esc((p2.files || {}).summary || "runs/p2-full-20261220/summary.json")}</span>,
-      <span class="mono">rankings.jsonl</span>, <span class="mono">report.md</span>.
-      Configure with <span class="mono">M1_APP_P2_RUN</span>.</p>`;
-
-  const p1Body = p1.present ? `
-    <dl class="kv">
-      <dt>Run directory</dt><dd class="mono">${esc(p1.run_dir)}</dd>
-    </dl>
-    <div class="mt-8">${kvTable(flatten(p1.summary || {}).map(([k, v]) => [k, v]))}</div>
-    ${p1.report_md ? `<h3 class="mt-16">Recorded P1 report</h3>${renderMd(p1.report_md)}` : ""}
-  ` : `
-    ${emptyState("No recorded P1 report found — this page never computes or invents P1 metrics.")}
-    <p class="muted mt-8" style="font-size:13px">The application auto-discovers
-      <span class="mono">&lt;artifact_root&gt;/*/summary.json</span> with
-      <span class="mono">track: "P1"</span>, or an explicit
-      <span class="mono">M1_APP_P1_RUN</span> directory containing
-      <span class="mono">summary.json</span> + <span class="mono">report.md</span>.</p>`;
-
-  root.innerHTML = `
-    <div class="page-head">
-      <h1>Evaluation — recorded artifacts only</h1>
-      <p>Figures below are read from frozen files written by
-      <code>tools/m1_s4.py score/report</code>. Nothing on this page is computed by the
-      application, except one verification pass (described under “Metric explanations”).</p>
-    </div>
-
-    <div class="grid cols-2">
-      <section class="card">
-        <h2>P2 — glaucoma kNN (confirmatory) ${p2.present ? '<span class="chip ok">recorded</span>' : '<span class="chip warn">absent</span>'}</h2>
-        ${p2Body}
-      </section>
-
-      <section class="card">
-        <h2>P1 — image→text retrieval ${p1.present ? '<span class="chip ok">recorded</span>' : '<span class="chip warn">absent</span>'}</h2>
-        ${p1Body}
-      </section>
-    </div>
-
-    <section class="card mt-16">
-      <h2>Metric explanations</h2>
-      <dl class="kv">
-        <dt>P2 AUROC</dt>
-        <dd>Probability that a randomly chosen glaucoma-positive test image receives a higher
-        top-5 neighbour-label fraction than a randomly chosen glaucoma-negative one (ties count
-        as half). It measures <strong>retrieval ranking quality of label transfer</strong> —
-        it is <strong>not</strong> diagnostic accuracy and supports no clinical claim.</dd>
-        <dt>Verification pass</dt>
-        <dd>When labels are present, the page recomputes AUROC from
-        <code>rankings.jsonl</code> + <code>corpus_labels.json</code>/<code>test_labels.json</code>
-        using the pipeline's own <code>glaucoma_fraction</code> + <code>auroc</code> and requires
-        it to equal <code>summary.json</code> (tolerance 1e-12). A mismatch serves a 503 instead
-        of a number.</dd>
-        <dt>P1 R@k</dt>
-        <dd>Recall@k over the frozen image→text pairs: fraction of queries whose paired
-        <code>gpt4_summary</code> text appears in the top-k stored neighbours.
-        MRR@10 is the mean reciprocal rank of the paired text within the top 10.
-        Pooled numbers aggregate all 7,000 image queries.</dd>
-        <dt>Backend</dt>
-        <dd>The ranking backend recorded in the frozen summary (NumPy cosine in this run).
-        The application serves rankings as bytes from disk — it never re-ranks.</dd>
-      </dl>
-    </section>`;
-}
-
-/* ---------------------------------------------------------------- Dataset */
-const ds = { split: "", search: "", offset: 0, limit: 25, total: 0, items: [], stats: null };
-
-async function renderDataset(root) {
-  root.innerHTML = `
-    <div class="page-head">
-      <h1>Dataset Explorer</h1>
-      <p>Files listed from <code>records.json</code> (row order = embedding order).
-      Demographic metadata is hidden by default and only fetched per-record on request.</p>
-    </div>
-
-    <div class="grid cols-2" id="ds-stats">
-      <section class="card">${skeletonBlock(150)}</section>
-      <section class="card">${skeletonBlock(150)}</section>
-    </div>
-
-    <div class="toolbar mt-16">
-      <div role="group" aria-label="Filter by split" style="display:flex; gap:6px; flex-wrap:wrap">
-        ${["", "train", "validation", "test"].map((s) => `
-          <button class="btn small ${ds.split === s ? "primary" : ""}" data-split="${s}" type="button">
-            ${s === "" ? "All" : s[0].toUpperCase() + s.slice(1)}
-          </button>`).join("")}
-      </div>
-      <input class="search" id="ds-search" type="search" placeholder="filename contains…"
-             value="${esc(ds.search)}" autocomplete="off">
-      <div class="spacer"></div>
-      <div class="pager" id="ds-pager"></div>
-    </div>
-
-    <section class="card" id="ds-table">${skeletonBlock(260)}</section>`;
-
-  $$("[data-split]").forEach((btn) => btn.addEventListener("click", () => {
-    ds.split = btn.dataset.split;
-    ds.offset = 0;
-    renderDataset(root);
-  }));
-  let debounce = null;
-  $("#ds-search").addEventListener("input", (ev) => {
-    clearTimeout(debounce);
-    debounce = setTimeout(() => {
-      ds.search = ev.target.value.trim();
-      ds.offset = 0;
-      dsLoadTable();
-    }, 350);
-  });
-
-  try {
-    ds.stats = await api("/api/dataset/stats");
-    renderStats();
-  } catch (err) {
-    $("#ds-stats").innerHTML = errorState(err.message, () => renderDataset(root));
-  }
-  await dsLoadTable();
-}
-
-function renderStats() {
-  const s = ds.stats;
-  const splitBars = Object.entries(s.splits).map(([name, n]) => `
-    <div class="bar-row"><span class="bar-label">${esc(name)}</span>
-      <div class="bar"><i style="width:${((n / s.records_total) * 100).toFixed(1)}%"></i></div>
-      <span class="bar-val">${n}</span></div>`).join("");
-
-  let labelHtml = "";
-  if (s.label_distribution) {
-    const rows = [];
-    for (const [split, dist] of Object.entries(s.label_distribution)) {
-      if (dist && dist.note) { rows.push(`<div class="bar-row"><span class="bar-label">${esc(split)}</span>
-        <span class="muted" style="font-size:12.5px">${esc(dist.note)}</span></div>`); continue; }
-      if (!dist) continue;
-      const total = dist.label_0 + dist.label_1 || 1;
-      rows.push(`
-        <div class="bar-row"><span class="bar-label">${esc(split)} · label 0</span>
-          <div class="bar"><i style="width:${((dist.label_0 / total) * 100).toFixed(1)}%"></i></div>
-          <span class="bar-val">${dist.label_0}</span></div>
-        <div class="bar-row"><span class="bar-label">${esc(split)} · label 1</span>
-          <div class="bar alt"><i style="width:${((dist.label_1 / total) * 100).toFixed(1)}%"></i></div>
-          <span class="bar-val">${dist.label_1}</span></div>`);
-    }
-    labelHtml = rows.join("");
-  } else {
-    labelHtml = `<p class="muted" style="font-size:13px">Label files not found — distribution not shown.</p>`;
-  }
-
-  $("#ds-stats").innerHTML = `
-    <section class="card">
-      <h2>Splits <span class="sub">from records.json</span></h2>
-      ${splitBars}
-      <div class="stat-sub">${esc(s.records_total)} total · image member
-        <code>${esc(s.image.member)}</code>, ${esc(s.image.dims)} ${esc(s.image.dtype)}</div>
-    </section>
-    <section class="card">
-      <h2>Glaucoma label distribution <span class="sub">recorded label files</span></h2>
-      ${labelHtml}
-      <div class="stat-sub">Labels describe stored records for retrieval evaluation only —
-        never a diagnosis.</div>
-    </section>`;
-}
-
-async function dsLoadTable() {
-  const table = $("#ds-table");
-  if (!table) return;
-  table.innerHTML = skeletonBlock(260);
-  try {
-    const params = new URLSearchParams({
-      split: ds.split, search: ds.search,
-      offset: String(ds.offset), limit: String(ds.limit),
-    });
-    const list = await api(`/api/dataset?${params}`);
-    ds.total = list.total;
-    ds.items = list.items;
-    const from = ds.total === 0 ? 0 : ds.offset + 1;
-    const to = Math.min(ds.offset + ds.limit, ds.total);
-    $("#ds-pager").innerHTML = `
-      <button class="btn small" id="ds-prev" type="button" ${ds.offset === 0 ? "disabled" : ""}>◀</button>
-      <span>${from}–${to} of ${ds.total}</span>
-      <button class="btn small" id="ds-next" type="button" ${to >= ds.total ? "disabled" : ""}>▶</button>`;
-    $("#ds-prev").addEventListener("click", () => { ds.offset = Math.max(0, ds.offset - ds.limit); dsLoadTable(); });
-    $("#ds-next").addEventListener("click", () => { ds.offset += ds.limit; dsLoadTable(); });
-
-    if (!list.items.length) {
-      table.innerHTML = emptyState(
-        ds.search ? `No record filename contains “${ds.search}”.` : "No records in this split."
-      );
-      return;
-    }
-    table.innerHTML = `
-      <div class="table-wrap"><table class="data">
-        <thead><tr><th>Image</th><th>Row</th><th>Filename</th><th>Split</th><th>Label</th></tr></thead>
-        <tbody>
-          ${list.items.map((it) => `
-            <tr class="row-click" data-row="${it.row}" tabindex="0"
-                aria-label="Preview ${esc(it.filename)}">
-              <td><img src="${esc(it.thumb_url)}" alt="" loading="lazy"></td>
-              <td class="mono">${it.row}</td>
-              <td class="mono">${esc(it.filename)}</td>
-              <td>${chipForSplit(it.split)}</td>
-              <td>${it.glaucoma_label != null ? chipForLabel(it.glaucoma_label) : '<span class="muted">—</span>'}</td>
-            </tr>`).join("")}
-        </tbody>
-      </table></div>
-      <p class="muted" style="font-size:12.5px">Click a row for the full-size preview.
-        Demographics require an explicit request inside the preview.</p>`;
-
-    $$("tr.row-click", table).forEach((tr) => {
-      const open = () => openDatasetPreview(Number(tr.dataset.row));
-      tr.addEventListener("click", open);
-      tr.addEventListener("keydown", (ev) => { if (ev.key === "Enter") open(); });
-    });
-  } catch (err) {
-    table.innerHTML = errorState(err.message, () => dsLoadTable());
-  }
-}
-
-async function openDatasetPreview(row) {
-  openModal(`
-    <h2>Loading…</h2>
-    <div class="modal-sub">row ${row}</div>
-    ${skeletonBlock(300)}
-  `, { wide: true });
-  try {
-    const detail = await api(`/api/records/${row}`);
-    openModal(`
-      <h2>${esc(detail.filename)}</h2>
-      <div class="modal-sub">${chipForSplit(detail.split)} · row ${detail.row}
-        ${detail.is_test_query ? '<span class="chip test">held-out test</span>' : ""}</div>
-      <div class="zoom-img"><img src="${esc(detail.image_url)}" alt="Fundus image ${esc(detail.filename)}"></div>
-      <div class="modal-actions">
-        <button class="btn primary" id="ds-meta" type="button">Show demographics</button>
-      </div>
-      <div id="ds-meta-out" class="mt-16"></div>
-    `, { wide: true });
-    $("#ds-meta").addEventListener("click", async () => {
-      const out = $("#ds-meta-out");
-      out.innerHTML = skeletonBlock(120);
+  const details = $$("#modal-root .disclose")[0];
+  if (details) {
+    details.addEventListener("toggle", async () => {
+      if (!details.open) return;
+      const body = $("#om-info");
+      if (!body || body.dataset.loaded) return;
+      body.dataset.loaded = "1";
       try {
         const full = await api(`/api/records/${row}?meta=1`);
-        out.innerHTML = `
-          <div class="card" style="box-shadow:none">
-            <h3>Demographics <span class="sub">sensitive — shown only on request</span></h3>
-            ${kvTable(Object.entries(full.metadata || {}))}
-            ${full.glaucoma_label != null ? `<p class="mt-8">${chipForLabel(full.glaucoma_label)}</p>` : ""}
-          </div>`;
-        $("#ds-meta").disabled = true;
+        body.innerHTML = `${metaTable(full.metadata)}
+          ${full.glaucoma_label != null ? `
+            <div class="callout callout-calm" style="margin-top:16px">
+              <strong>Stored research label</strong>
+              <p>Label ${full.glaucoma_label} on this training record — used only to measure
+                 the experiment afterwards. Not a diagnosis, and not used to pick this match.</p>
+            </div>` : ""}`;
       } catch (err) {
-        out.innerHTML = errorState(err.message, () => $("#ds-meta").click());
+        body.dataset.loaded = "";
+        body.innerHTML = errorState(err.message, () => details.dispatchEvent(new Event("toggle")));
       }
     });
-  } catch (err) {
-    openModal(`<h2>Could not load record</h2>${errorState(err.message, () => openDatasetPreview(row))}`);
   }
 }
 
-/* ------------------------------------------------------------------ About */
-async function renderAbout(root) {
+/* ========================================================== FINDINGS ===== */
+async function renderFindings(root) {
   root.innerHTML = `
-    <div class="page-head">
-      <h1>About &amp; Methodology</h1>
-      <p>What this application is, what the experiment did, and what it deliberately does not claim.</p>
-    </div>
+    <header class="page-head">
+      <span class="eyebrow">Research findings</span>
+      <h1 class="page-title">What we tested —<br>and what it means.</h1>
+      <p class="page-deck">
+        This page reports the completed experiments in plain language, using only
+        recorded results. Nothing here is recomputed, reinterpreted, or overstated.
+      </p>
+    </header>
 
-    <div class="prose">
-      <div class="callout">
-        <strong>Research demonstration only. Not intended for diagnosis, clinical decisions, or patient care.</strong>
-        Retrieval label-transfer is a research proxy for ranking quality — it is not clinical
-        diagnosis, and no output of this application should ever be used for patient care.
+    <section class="section">
+      <div class="section-head">
+        <span class="section-index">01</span>
+        <div>
+          <h2 class="section-title">The question</h2>
+          <p class="section-sub">Why similarity search, and what we asked of it.</p>
+        </div>
       </div>
+      <div class="prose" style="padding:0;max-width:74ch">
+        <p>Labels for medical images are expensive; visual similarity is cheap. If a
+        system can surface the images that look most like the one in front of you, the
+        neighbours might carry useful signal. We tested that idea with a
+        <strong>frozen</strong> system — a pretrained model that was never fine-tuned,
+        searching a fixed library, with results recorded once.</p>
+        <ul>
+          <li><strong>P1 · Image → text:</strong> can an image retrieve its own written
+              description from a library of reports?</li>
+          <li><strong>P2 · Glaucoma similarity:</strong> does the similarity score rank
+              images by their recorded glaucoma label better than chance?</li>
+        </ul>
+        <p class="muted">Below, P2 is reported in full. P1 appears in the technical
+        appendix when a recorded report exists in this installation.</p>
+      </div>
+    </section>
 
-      <h2>Dataset</h2>
-      <p><strong>FairVLMed</strong> — 10,000 retinal OCT/fundus records in NPZ containers
-      (7,000 training · 1,000 validation · 2,000 held-out test). Each record carries a
-      <code>slo_fundus</code> image (664×512 uint8 grayscale), demographics
-      (age, gender, race, ethnicity, language, marital status), and a glaucoma label.
-      The dataset is licensed <strong>CC BY-NC-ND 4.0</strong>: local research use only —
-      no redistribution, no derivatives, and it never leaves this machine through this
-      application (there are no upload endpoints).</p>
+    <section class="section">
+      <div class="section-head">
+        <span class="section-index">02</span>
+        <div>
+          <h2 class="section-title">How the experiment worked</h2>
+          <p class="section-sub">The P2 evaluation, in four steps.</p>
+        </div>
+      </div>
+      <div class="finding-flow" id="find-flow">${skeleton(150)}</div>
+      <div class="callout callout-calm" style="margin-top:24px">
+        <strong>Why this is fair</strong>
+        <p>The model never sees a single label while searching — labels are read only
+           afterwards, to measure how well the frozen scores separate them.</p>
+      </div>
+      <div id="find-labels" style="margin-top:34px">${skeleton(120)}</div>
+    </section>
 
-      <h2>Embedding extraction</h2>
-      <p>Images are embedded once, offline, with a <strong>pretrained OpenCLIP
-      RN50-CC12M</strong> encoder in FP32 (10,000 × 1024 float32 vectors). This application
-      does not run the encoder; it reads the precomputed <code>embeddings.npy</code> header
-      for display only. The checkpoint is the frozen baseline — it is
-      <strong>not</strong> a fine-tuned MMed-RAG model, and nothing here fine-tunes it.</p>
+    <section class="section">
+      <div class="section-head">
+        <span class="section-index">03</span>
+        <div>
+          <h2 class="section-title">What we found</h2>
+          <p class="section-sub">The recorded result of the P2 evaluation.</p>
+        </div>
+      </div>
+      <div id="find-result">${skeleton(260)}</div>
+    </section>
 
-      <h2>Retrieval approach</h2>
-      <p>Neighbours are found by cosine similarity over the frozen embeddings with a NumPy
-      backend, and the top-15 per query were written to <code>rankings.jsonl</code> during
-      the frozen run. The explorer <strong>serves those bytes as recorded</strong>: no query
-      embedding is loaded, no similarity is computed, no ranking is ever re-run or edited.</p>
+    <section class="section">
+      <div class="section-head">
+        <span class="section-index">04</span>
+        <div>
+          <h2 class="section-title">What it does not mean</h2>
+          <p class="section-sub">Stated plainly, because it matters.</p>
+        </div>
+      </div>
+      <div id="find-limits">${skeleton(160)}</div>
+    </section>
 
-      <h2>Experiment design (P1 / P2)</h2>
-      <ul>
-        <li><strong>P1 — image→text retrieval.</strong> 7,000 training images query a corpus
-        of their paired <code>gpt4_summary</code> texts; endpoints are Recall@1/5/10 and
-        MRR@10 (pooled primary). Reported only when a recorded P1 <code>summary.json</code>
-        is present.</li>
-        <li><strong>P2 — glaucoma kNN label transfer (confirmatory).</strong> Each of the
-        2,000 held-out test images retrieves its top-5 training neighbours; the fraction of
-        neighbours labelled glaucoma becomes the score, and AUROC over those scores against
-        the recorded test labels is the endpoint (≈0.642676 in the frozen run, backend
-        NumPy). The Evaluation page recomputes this value from the recorded files and
-        refuses to display anything if it disagrees.</li>
-      </ul>
+    <section class="section">
+      <div class="section-head">
+        <span class="section-index">05</span>
+        <div>
+          <h2 class="section-title">Experiment status</h2>
+          <p class="section-sub">Completed work versus work that was deliberately not done.</p>
+        </div>
+      </div>
+      <div id="find-status">${skeleton(220)}</div>
+    </section>
 
-      <h2>What this application does NOT do</h2>
-      <ul>
-        <li>No diagnosis, triage, or clinical decision support of any kind.</li>
-        <li>No training, embedding extraction, or evaluation runs — the frozen P1/P2
-        results are inputs, never outputs.</li>
-        <li>No uploads: dataset images, embeddings, and checkpoints stay local.</li>
-        <li>No fabrication: if a recorded file is missing, the page says so instead of
-        showing a placeholder number.</li>
-        <li>No claim that AUROC ≈ 0.6427 is "diagnostic accuracy" — it is a retrieval
-        ranking metric on a research dataset.</li>
-      </ul>
+    <section class="section tech-block">
+      <div class="section-head">
+        <span class="section-index">06</span>
+        <div>
+          <h2 class="section-title">Technical appendix</h2>
+          <p class="section-sub">Recorded reports, provenance and verification — for those who want to inspect them.</p>
+        </div>
+      </div>
+      <div id="find-tech">${skeleton(160)}</div>
+    </section>`;
 
-      <h2>Limitations</h2>
-      <ul>
-        <li>Single dataset, single modality (Slo fundus); no external validation,
-        no reader study, no clinical ground truth beyond recorded labels.</li>
-        <li>Label transfer measures corpus label structure, not patient outcomes.</li>
-        <li>Validation-split results are unlabelled in this release.</li>
-        <li>The baseline encoder was never fine-tuned for this task.</li>
-        <li>Rankings are frozen: the app reflects the experiment as run, warts and all.</li>
-      </ul>
-
-      <h2>Provenance</h2>
-      <p>Every displayed artifact is a file with a path shown next to it:
-      <code>records.json</code>, <code>embeddings.npy</code>, <code>rankings.jsonl</code>,
-      <code>summary.json</code>, <code>corpus_labels.json</code>, <code>test_labels.json</code>,
-      <code>report.md</code>, and <code>p2_provenance.json</code>. Digests (plan digest,
-      rankings SHA-256) come verbatim from the recorded summary. Configure paths with
-      <code>M1_APP_*</code> environment variables — no source edits.</p>
-
-      <h2>Interface</h2>
-      <p>Keyboard: <kbd>Alt</kbd>-free navigation via the sidebar; in the explorer,
-      <strong>◀ / ▶</strong> step through queries when no dialog is open;
-      <kbd>Esc</kbd> closes any dialog. Works in Brave and other modern browsers on Windows.</p>
-    </div>`;
+  loadFlow();
+  loadLabels();
+  loadResult();
+  loadLimits();
+  loadStatus();
+  loadTech();
 }
 
-/* ------------------------------------------------------------------- boot */
+async function loadFlow() {
+  const host = $("#find-flow");
+  if (!host) return;
+  try {
+    const stats = await api("/api/dataset/stats");
+    const test = stats.splits?.Test ?? "2,000";
+    const train = stats.splits?.Training ?? "7,000";
+    if (!host.isConnected) return;
+    host.innerHTML = `
+      <div class="flow-step">
+        <span class="flow-idx">STEP 01</span>
+        <h3>Embed the test image</h3>
+        <p>One of ${fmtInt(test)} held-out photographs is turned into a numeric
+           fingerprint by a pretrained model — once, offline.</p>
+      </div>
+      <div class="flow-step">
+        <span class="flow-idx">STEP 02</span>
+        <h3>Search the library</h3>
+        <p>Its nearest neighbours are found among ${fmtInt(train)} training images by
+           cosine similarity. The results were frozen at evaluation time.</p>
+      </div>
+      <div class="flow-step">
+        <span class="flow-idx">STEP 03</span>
+        <h3>Score the neighbours</h3>
+        <p>The score is the share of the five nearest neighbours that carry the
+           glaucoma label — a number between 0 and 1.</p>
+      </div>
+      <div class="flow-step">
+        <span class="flow-idx">STEP 04</span>
+        <h3>Measure the ranking</h3>
+        <p>All ${fmtInt(test)} scores are ranked against the recorded labels,
+           producing one AUROC value for the whole experiment.</p>
+      </div>`;
+  } catch (err) {
+    if (host.isConnected) host.innerHTML = errorState(err.message, loadFlow, { title: "Experiment diagram unavailable" });
+  }
+}
+
+async function loadLabels() {
+  const host = $("#find-labels");
+  if (!host) return;
+  try {
+    const stats = await api("/api/dataset/stats");
+    const dist = stats.label_distribution;
+    if (!host.isConnected) return;
+    if (!dist || !dist.Training) {
+      host.innerHTML = "";
+      return;
+    }
+    const rows = [];
+    for (const [split, d] of Object.entries(dist)) {
+      if (!d || d.note || d.label_0 == null) continue;
+      const total = (d.label_0 + d.label_1) || 1;
+      rows.push(`
+        <div class="bar-row">
+          <span class="bar-label">${esc(split)} · no glaucoma label</span>
+          <span class="bar alt"><i style="width:${((d.label_0 / total) * 100).toFixed(1)}%"></i></span>
+          <span class="bar-val">${fmtInt(d.label_0)}</span>
+        </div>
+        <div class="bar-row">
+          <span class="bar-label">${esc(split)} · glaucoma label</span>
+          <span class="bar"><i style="width:${((d.label_1 / total) * 100).toFixed(1)}%"></i></span>
+          <span class="bar-val">${fmtInt(d.label_1)}</span>
+        </div>`);
+    }
+    host.innerHTML = `
+      <h3 style="font-family:var(--serif);font-weight:500;font-size:1.15rem;margin:0 0 6px">
+        The labels used for measurement</h3>
+      <p class="muted" style="font-size:14.5px;max-width:60ch;margin:0 0 18px">
+        Roughly balanced classes in every labelled split — so a score of 0.5 really does
+        mean chance. Labels come from the recorded dataset and are used only for
+        evaluation, never for searching.</p>
+      <div class="bars">${rows.join("")}</div>`;
+  } catch (err) {
+    if (host.isConnected) host.innerHTML = errorState(err.message, loadLabels, { title: "Label context unavailable" });
+  }
+}
+
+async function loadResult() {
+  const host = $("#find-result");
+  if (!host) return;
+  try {
+    const ev = await api("/api/evaluation");
+    const p2 = ev.p2 || {};
+    if (!host.isConnected) return;
+    if (!p2.present) {
+      host.innerHTML = emptyState({
+        title: "No recorded evaluation found",
+        body: "This installation does not contain the P2 result files. The application shows nothing rather than inventing a number.",
+      });
+      return;
+    }
+    const auroc = Number(p2.auroc);
+    const pct = (auroc * 100).toFixed(1);
+    const n = fmtInt(p2.n_queries);
+    const cons = p2.consistency || {};
+    const demoNote = IS_DEMO ? `
+      <div class="callout callout-demo">
+        <strong>Synthetic demo result — not a research finding</strong>
+        <p>This number was produced by the generated demo fixture, not by the real
+           experiment. The production instance reports the AUROC recorded in the frozen
+           P2 run artifacts; those files are never present on a demo instance.</p>
+      </div>` : "";
+    host.innerHTML = `
+      ${demoNote}
+      <div class="result-hero">
+        <div>
+          <div class="result-number">${auroc.toFixed(3).replace(".", "<span class='result-dec'>.</span>")}</div>
+          <div class="result-caption">AUROC · P2 similarity evaluation</div>
+          <div class="result-exact" title="The value exactly as recorded in the artifacts">as recorded: ${esc(String(p2.auroc))}</div>
+        </div>
+        <div class="result-copy">
+          <p><strong>What ${auroc.toFixed(3)} means.</strong> AUROC is a
+          <strong>ranking-discrimination measure</strong>: approximately the probability
+          that a randomly selected image with the glaucoma label receives a higher
+          similarity score than a randomly selected image without one, drawn from the
+          held-out set. A ranking with no signal scores 0.500; a perfect ranking scores
+          1.000.</p>
+          <p><strong>What it does not mean.</strong> It is <strong>not diagnostic
+          accuracy</strong>, and it does not mean the system is “correct
+          ${Math.round(auroc * 100)}% of the time” — no decision threshold is applied and
+          no diagnosis is made. It describes how well the frozen similarity scores order
+          ${n} held-out images by their recorded research label, and nothing more. It
+          supports no clinical claim.</p>
+        </div>
+      </div>
+
+      <div class="gauge" role="img"
+           aria-label="Gauge: AUROC ${auroc.toFixed(3)} on a scale from 0 to 1, chance level 0.5">
+        <div class="gauge-track">
+          <div class="gauge-fill" style="width:${pct}%"></div>
+          <div class="gauge-chance" style="left:50%"></div>
+          <div class="gauge-label chance" style="left:50%">chance · 0.500</div>
+          <div class="gauge-result" style="left:${pct}%"></div>
+          <div class="gauge-label result" style="left:${pct}%">${auroc.toFixed(3)}</div>
+        </div>
+        <div class="gauge-ends"><span>0.000</span><span>1.000</span></div>
+      </div>
+
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:30px">
+        <span class="chip">${n} held-out queries</span>
+        <span class="chip">frozen results · never re-run</span>
+        ${cons.performed
+          ? `<span class="chip chip-ok">verified: recorded value reproduced from frozen files</span>`
+          : `<span class="chip chip-warn">verification skipped</span>`}
+      </div>`;
+  } catch (err) {
+    if (host.isConnected) host.innerHTML = errorState(err.message, loadResult, { title: "The recorded result could not be loaded" });
+  }
+}
+
+const FALLBACK_LIMITS = [
+  "Visual similarity is not a diagnosis: neighbours carry the corpus’s labels, never a judgment about any patient.",
+  "The AUROC reported here measures how well similarity orders images by a recorded label — it is not diagnostic accuracy.",
+  "The model is a frozen pretrained baseline: it was never fine-tuned for this task, and nothing was clinically validated.",
+  "One dataset, one imaging modality; no external validation and no reader study.",
+  "Results are served exactly as recorded — the application never re-ranks, so it adds no new findings.",
+];
+
+async function loadLimits() {
+  const host = $("#find-limits");
+  if (!host) return;
+  let limits = FALLBACK_LIMITS;
+  try {
+    const dash = await api("/api/dashboard");
+    if (Array.isArray(dash.limitations) && dash.limitations.length) limits = dash.limitations;
+  } catch (_e) { /* fall back to the built-in wording */ }
+  if (!host.isConnected) return;
+  host.innerHTML = `
+    <div class="callout" style="max-width:74ch">
+      <strong>The one-line version</strong>
+      <p>A score meaningfully above 0.500 means the similarity ranking discriminates
+         like-labelled images better than chance — a promising retrieval signal,
+         lightyears from a clinical tool.</p>
+    </div>
+    <ul style="margin-top:24px;padding-left:20px;max-width:74ch;display:grid;gap:12px">
+      ${limits.map((l) => `<li class="muted" style="font-size:15.5px;line-height:1.65">${esc(l)}</li>`).join("")}
+    </ul>`;
+}
+
+async function loadStatus() {
+  const host = $("#find-status");
+  if (!host) return;
+  let p2Present = false;
+  let p1Present = false;
+  try {
+    const ev = await api("/api/evaluation");
+    p2Present = Boolean(ev.p2 && ev.p2.present);
+    p1Present = Boolean(ev.p1 && ev.p1.present);
+  } catch (_e) { /* status rows will show absence */ }
+  if (!host.isConnected) return;
+
+  const rows = [
+    {
+      state: p2Present ? "done" : "absent",
+      name: "P2 · glaucoma similarity evaluation",
+      note: p2Present ? "Complete — result reported above" : "No recorded report in this installation",
+    },
+    {
+      state: p1Present ? "done" : "none",
+      name: "P1 · image → text retrieval evaluation",
+      note: p1Present ? "Complete — see the technical appendix" : "No recorded report in this installation",
+    },
+    { state: "none", name: "Fine-tuning the retrieval model", note: "Not performed — the pretrained baseline is used as-is" },
+    { state: "none", name: "Training stages (DPO / LLaVA)", note: "Not implemented in this project" },
+    { state: "none", name: "Multi-dataset validation", note: "Not performed" },
+    { state: "none", name: "Clinical validation / reader study", note: "Not performed — and out of scope for this demonstration" },
+  ];
+  host.innerHTML = `<div class="status-list">${rows.map((r) => `
+    <div class="status-row">
+      <span class="status-dot ${r.state}" aria-hidden="true"></span>
+      <span class="status-name">${esc(r.name)}</span>
+      <span class="status-note">${esc(r.note)}</span>
+    </div>`).join("")}</div>`;
+}
+
+async function loadTech() {
+  const host = $("#find-tech");
+  if (!host) return;
+  try {
+    const ev = await api("/api/evaluation");
+    const p2 = ev.p2 || {};
+    const p1 = ev.p1 || {};
+    if (!host.isConnected) return;
+
+    const consistency = p2.consistency || {};
+    host.innerHTML = `
+      <details class="disclose">
+        <summary>Recorded evaluation summary (raw)</summary>
+        <div class="disclose-body">
+          ${kvTable(flatten(p2.summary || {}).slice(0, 40))}
+        </div>
+      </details>
+
+      <details class="disclose">
+        <summary>Verification of the reported number</summary>
+        <div class="disclose-body">
+          ${consistency.performed ? kvTable([
+            ["Method", consistency.method || "—"],
+            ["Recomputed AUROC", consistency.recomputed_auroc],
+            ["Recorded AUROC", consistency.reported_auroc],
+            ["Absolute difference", consistency.abs_diff],
+            ["Neighbours used (k)", consistency.k],
+            ["Tolerance", "1e-12 — a mismatch serves an error instead of a number"],
+          ]) : `<p class="muted" style="margin:0">${esc(consistency.reason || "Verification was not performed.")}</p>`}
+        </div>
+      </details>
+
+      <details class="disclose">
+        <summary>Full recorded report</summary>
+        <div class="disclose-body">
+          ${p2.report_md ? renderMd(p2.report_md)
+            : `<p class="muted" style="margin:0">No report.md found at
+               <span class="mono">${esc((p2.files || {}).report || "the configured run directory")}</span>.</p>`}
+        </div>
+      </details>
+
+      <details class="disclose">
+        <summary>Provenance (recorded, never modified)</summary>
+        <div class="disclose-body">
+          ${p2.provenance ? kvTable(flatten(p2.provenance).slice(0, 60))
+            : `<p class="muted" style="margin:0">No provenance file found.</p>`}
+        </div>
+      </details>
+
+      <details class="disclose">
+        <summary>P1 · image → text experiment</summary>
+        <div class="disclose-body">
+          ${p1.present ? `
+            ${kvTable(flatten(p1.summary || {}).slice(0, 40))}
+            ${p1.report_md ? `<div style="margin-top:16px">${renderMd(p1.report_md)}</div>` : ""}`
+          : `<p class="muted" style="margin:0">No P1 report is present in this installation —
+             nothing is computed to fill the gap.</p>`}
+        </div>
+      </details>`;
+  } catch (err) {
+    if (host.isConnected) host.innerHTML = errorState(err.message, loadTech, { title: "Technical appendix unavailable" });
+  }
+}
+
+/* ============================================================== ABOUT ==== */
+async function renderAbout(root) {
+  root.innerHTML = `
+    <header class="page-head">
+      <span class="eyebrow">About</span>
+      <h1 class="page-title">A research viewer for<br>medical image retrieval.</h1>
+      <p class="page-deck">
+        What this project is, what it is built from, and where it stops.
+      </p>
+    </header>
+
+    <div class="prose">
+      <h2><span class="sec-idx">01 · Purpose</span>Why MMed-RAG exists</h2>
+      <p class="lede">
+        MMed-RAG is a <strong>read-only research demonstration</strong> of one idea:
+        finding medically similar images by visual resemblance. It lets anyone explore
+        a real retinal-image library, see what a frozen model considers similar, and
+        read the completed experiments — with their limits stated as plainly as their
+        results.
+      </p>
+      <p>It is deliberately not a product, not a diagnostic tool, and not a service.
+      It never uploads anything, never modifies the research artifacts, and never
+      claims more than the recorded files support.</p>
+
+      <h2><span class="sec-idx">02 · Dataset</span>The images</h2>
+      <p id="about-dataset">${skeleton(80)}</p>
+      <ul>
+        <li><strong>FairVLMed</strong> retinal photographs in NPZ containers —
+            a <code>slo_fundus</code> image per record (grayscale), plus demographics
+            and a recorded glaucoma label used only for evaluation.</li>
+        <li>Licensed <strong>CC BY-NC-ND 4.0</strong>: local research use only —
+            no redistribution, no derivatives. Images never leave the machine through
+            this application; there are no upload endpoints.</li>
+        <li>Demographics are sensitive: they stay hidden until you explicitly ask to
+            see them, one record at a time.</li>
+      </ul>
+
+      <h2><span class="sec-idx">03 · Method</span>How the research works</h2>
+      <ul>
+        <li><strong>Embed once.</strong> Every image is converted to a numeric
+            fingerprint offline with a pretrained vision model
+            (OpenCLIP RN50-CC12M, FP32). The application never runs the model.</li>
+        <li><strong>Search by resemblance.</strong> Similarity is cosine distance over
+            those fingerprints. The top matches for every test image were computed once
+            during the study and frozen to disk.</li>
+        <li><strong>Measure afterwards.</strong> Two evaluations were recorded: P1
+            (image → its written description) and P2 (do neighbours’ glaucoma labels
+            order better than chance?). This viewer only reads those records.</li>
+        <li><strong>Verify, don’t trust.</strong> When labels are present, the
+            application re-derives the reported score from the frozen files and refuses
+            to display it if the two disagree.</li>
+      </ul>
+
+      <h2><span class="sec-idx">04 · Technology</span>What it is built from</h2>
+      <p>A small, dependency-light stack chosen for reproducibility on ordinary
+      hardware — no GPU, no cloud, no build step:</p>
+      <div class="tech-tags">
+        <span class="tech-tag">Python 3.11</span>
+        <span class="tech-tag">FastAPI + uvicorn</span>
+        <span class="tech-tag">Vanilla JavaScript</span>
+        <span class="tech-tag">Hand-written CSS design system</span>
+        <span class="tech-tag">Standard-library NPZ &amp; PNG codecs</span>
+        <span class="tech-tag">NumPy (recorded ranking run only)</span>
+        <span class="tech-tag">Read-only SQLite / Postgres run history (optional)</span>
+      </div>
+
+      <h2><span class="sec-idx">05 · Limits</span>Where it stops</h2>
+      <div class="callout">
+        <strong>Research demonstration only</strong>
+        <p>Not intended for diagnosis, clinical decisions, or patient care. Retrieval
+           label-transfer is a research proxy for ranking quality — never a clinical
+           diagnosis. The reported AUROC is a retrieval metric, not diagnostic accuracy.</p>
+      </div>
+      <ul>
+        <li>Single dataset and single imaging modality; no external validation,
+            no reader study, no clinical ground truth beyond recorded labels.</li>
+        <li>The retrieval model is a frozen pretrained baseline — never fine-tuned,
+            never clinically validated.</li>
+        <li>Visual similarity between two images says nothing about whether they
+            share a condition.</li>
+        <li>Results are shown exactly as recorded; fixing a result would mean
+            re-running the research, which this application never does.</li>
+      </ul>
+
+      <p class="muted" style="margin-top:36px;font-size:14px">
+        Upstream project: MMed-RAG (pinned revision in
+        <span class="mono">vendor/PIN</span>) · provenance in
+        <span class="mono">PROVENANCE.md</span> · full application guide in
+        <span class="mono">docs/APP_GUIDE.md</span>.
+      </p>
+    </div>`;
+
+  try {
+    const stats = await api("/api/dataset/stats");
+    const host = $("#about-dataset");
+    if (host && host.isConnected) {
+      const s = stats.splits || {};
+      host.innerHTML = `
+        <strong>${fmtInt(stats.records_total)} retinal image records</strong> —
+        ${fmtInt(s.Training)} training · ${fmtInt(s.Validation)} validation ·
+        ${fmtInt(s.Test)} held-out test — each stored as
+        ${esc((stats.image && stats.image.dims) || "664 × 512")} grayscale pixels
+        under the <code>${esc((stats.image && stats.image.member) || "slo_fundus")}</code> key.`;
+    }
+  } catch (err) {
+    const host = $("#about-dataset");
+    if (host) host.innerHTML = errorState(err.message, () => route(), { title: "Dataset summary unavailable" });
+  }
+}
+
+/* ------------------------------------------------------------------ boot */
 function showDemoBanner() {
   const banner = $("#demo-banner");
   banner.hidden = false;
   banner.className = "demo-banner";
-  banner.textContent = "Synthetic demo dataset — records, rankings, and metrics on this "
-    + "instance are generated fixtures for interface testing, not the real experiment.";
+  banner.innerHTML = `<strong>Synthetic demo dataset.</strong> Records, images and results on this
+    instance are generated fixtures for interface testing — not the real experiment.`;
 }
 
-(async function boot() {
-  try {
-    const health = await api("/api/health");
-    if (health.demo) showDemoBanner();
-  } catch (_err) { /* views render their own error states */ }
-  if (!location.hash) history.replaceState(null, "", "#/dashboard");
-  await route();
+(function boot() {
+  api("/api/health")
+    .then((h) => {
+      IS_DEMO = Boolean(h.demo);
+      if (h.demo) showDemoBanner();
+    })
+    .catch(() => { /* views render their own error states; assume production */ })
+    .finally(() => {
+      if (!location.hash) history.replaceState(null, "", "#/home");
+      route();
+    });
 })();

@@ -68,13 +68,18 @@ fixture can never be mistaken for the real experiment.
 
 ## 2. Pages
 
+Four primary destinations — plain language first, technical detail only on
+request (expandable “More information” / “Technical details” sections):
+
 | Route | Contents |
 | --- | --- |
-| `#/dashboard` | Overview: dataset stats (10,000 NPZ; 7,000/1,000/2,000; 664×512 uint8 `slo_fundus`), embedding model (RN50-CC12M, FP32), retrieval backend (NumPy), P1/P2 status, P2 AUROC, research limitations |
-| `#/explorer` | Held-out test query → original image → frozen top-5 training neighbours (image, cosine score, filename, id) → click for detail with demographics on request; ◀/▶ steps through queries without a page reload; filename search; loading/error/empty states; click-to-zoom |
-| `#/evaluation` | **Recorded files only**: P2 `summary.json` (AUROC, n_queries, backend, digests), `report.md`, `p2_provenance.json`; P1 `summary.json`/`report.md` when present (honest "absent" state otherwise); metric explanations; one verification pass (below) |
-| `#/dataset` | Splits, filename search, per-row preview, label distribution; demographics hidden by default and fetched only per-record on explicit request |
-| `#/about` | Dataset, embedding extraction, retrieval approach, P1/P2 design, limitations, provenance, license, disclaimer |
+| `#/home` | First impression: hero with real fundus imagery and its five similarity satellites, one-paragraph explanation, **Explore Eye Images** call to action, dataset overview strip, three-step “how it works” |
+| `#/explore` | The centerpiece: contact-sheet browser (held-out set or entire dataset, filename search, show-more), prominent selected image with zoom, the five visually similar training images from the frozen rankings. Each match explains **why it was retrieved** (nearest neighbour by frozen cosine similarity), its **similarity score**, its **stored research label** where one exists, and whether that label **agrees with the query image’s label** — with an explicit statement of what the comparison does and does not establish; demographics and technical fields behind disclosures; designed loading/empty/error states |
+| `#/findings` | Research results for ordinary readers: the question, a four-step experiment diagram, the recorded AUROC (~0.643 on the real run, shown to 3 dp plus the full recorded precision) explained as a **ranking-discrimination measure** — approximately the probability that a randomly selected labelled image receives a higher similarity score than a randomly selected unlabelled one — with a chance-vs-result gauge, an explicit disavowal of the “correct 64% of the time” misreading (**not diagnostic accuracy**), label-balance context, limitations, completed-vs-not-performed status, and a technical appendix (raw summary, verification, report, provenance) behind disclosures. On demo instances (`/api/health` → `demo: true`) the result carries a prominent **synthetic-demo marker** so fixture numbers can never read as research findings |
+| `#/about` | Purpose, dataset overview + CC BY-NC-ND attribution, high-level methodology, technology list, limitations and disclaimer — kept concise |
+
+Older hashes (`#/dashboard`, `#/explorer`, `#/evaluation`, `#/dataset`)
+redirect to the new destinations so existing bookmarks keep working.
 
 The disclaimer is permanently visible in the top bar, the footer, the About
 page, and `/api/health`.
@@ -148,13 +153,17 @@ Design rules enforced in code:
 
 ### Frontend
 
-Single hash-routed page (`#/dashboard`, `#/explorer`, `#/evaluation`,
-`#/dataset`, `#/about`), system fonts (Segoe UI stack — native on Windows),
-WCAG-AA contrast, skip link, `aria-current` nav, keyboard ◀/▶ query
-stepping, `Esc`-closable dialogs, lightbox zoom, explicit skeleton/empty/
-error states, minimal animation (loading shimmer only, disabled under
-`prefers-reduced-motion`). Query cards are visually distinct from retrieved
-neighbours (cyan vs indigo, role labels). No CDN, no build step, no
+Single hash-routed page (`#/home`, `#/explore`, `#/findings`, `#/about`) with
+a distinctive “Ocular Atlas” art direction: warm near-black canvas, editorial
+serif display type, a coral accent drawn from fundus imagery, contact-sheet
+image grids, and instrument-reticle details. Editorial serif display
+(“Iowan Old Style”/Palatino/Georgia stack) over the native Windows sans;
+WCAG-AA contrast, skip link, `aria-current` nav, keyboard-selectable image
+cells, `Esc`-closable dialogs, click-to-zoom lightbox, explicit
+skeleton/empty/error states, purposeful transitions (view entrance, hover
+lift, gauge reveal) all disabled under `prefers-reduced-motion`. Query vs.
+retrieved images are labelled in words, and similarity is captioned as
+visual resemblance only — never as diagnosis. No CDN, no build step, no
 third-party JS.
 
 ---

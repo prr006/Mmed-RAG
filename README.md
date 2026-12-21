@@ -192,12 +192,16 @@ every scientific constant and may only be appended to: a diff there **is** a pro
 `datetime.UTC`, `StrEnum`), so this is a metadata inconsistency to resolve deliberately, not a bug
 to paper over. Treat **3.11 as the supported floor** until it is.
 
-## Browser application — Retrieval Explorer
+## Browser application — Retinal Similarity Viewer
 
-A read-only web UI over the frozen experiment: dashboard, retrieval explorer
-(test query → recorded top-5 neighbours), recorded P1/P2 evaluation with an
-AUROC consistency check, dataset explorer, and methodology page. Full guide:
-`docs/APP_GUIDE.md`.
+A read-only web experience over the frozen experiment with four destinations:
+**Home** (first impression), **Explore** (image browser → recorded visually
+similar images, each with its stored research label, similarity score, and
+label agreement with the query), **Research Findings** (the P2 result
+explained as a ranking-discrimination measure — not diagnostic accuracy —
+with an AUROC consistency check and a technical appendix), and **About**.
+Technical detail is progressive — digests, ids and raw reports only appear
+when explicitly opened. Full guide: `docs/APP_GUIDE.md`.
 
 ```powershell
 .venv-s4\Scripts\activate

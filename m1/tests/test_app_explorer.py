@@ -538,15 +538,37 @@ def test_frontend_shell_and_static_assets() -> None:
 
     # the disclaimer must be visible on the shell itself
     assert "Research demonstration only. Not intended for diagnosis" in index
-    for view in ("dashboard", "explorer", "evaluation", "dataset", "about"):
+    # exactly four primary destinations, each with its view function
+    for view in ("home", "explore", "findings", "about"):
         assert f'data-nav="{view}"' in index, f"nav entry {view} missing"
         assert f"render{view.capitalize()}" in js, f"view function {view} missing"
+    for stale in ("dashboard", "explorer", "evaluation", "dataset"):
+        assert f'data-nav="{stale}"' not in index, f"stale nav entry {stale}"
     # key API contracts the frontend relies on
     for path in ("/api/health", "/api/dashboard", "/api/queries",
                  "/ranking", "/api/images/", "/api/evaluation",
                  "/api/dataset", "/api/records/"):
         assert path in js, f"frontend never calls {path}"
+    # honest research framing in the primary experience
     assert "diagnostic accuracy" in js
+    assert "not a diagnosis" in js or "does not mean" in js
+    # AUROC is explained as ranking discrimination, with the "correct 64% of
+    # the time" misreading explicitly disavowed — never as accuracy
+    assert "ranking-discrimination" in js
+    assert "randomly selected" in js
+    assert "not diagnostic accuracy" in js
+    assert "% of the time" in js and "no decision threshold" in js
+    # every retrieved image explains why it was retrieved, its score, its
+    # stored label, and label agreement with the query
+    assert "nearest neighbours" in js
+    assert "glaucoma_label" in js
+    assert "agrees with your image" in js
+    assert "differs from your image" in js
+    assert "What this comparison shows" in js
+    assert "similarity score" in js or "similarity " in js
+    # demo instances mark fixture numbers as synthetic — never as research
+    assert "Synthetic demo result" in js
+    assert "as recorded" in js
     assert len(css) > 4000 and ":root" in css and "@media" in css
 
     if not _HAS_FASTAPI:
@@ -557,6 +579,53 @@ def test_frontend_shell_and_static_assets() -> None:
     assert status == 200 and headers["content-type"].startswith("text/html")
     assert b"Research demonstration only" in body
     status, headers, body = _asgi_get(app, "/static/app.js")
-    assert status == 200 and b"renderExplorer" in body
+    assert status == 200 and b"renderExplore" in body
     status, _, _ = _asgi_get(app, "/static/styles.css")
     assert status == 200
+
+
+def test_navigation_contract_is_four_destinations_with_legacy_fallback() -> None:
+    """The product exposes Home/Explore/Findings/About; old hashes redirect."""
+    static = Path(__file__).resolve().parents[2] / "app" / "static"
+    index = (static / "index.html").read_text(encoding="utf-8")
+    js = (static / "app.js").read_text(encoding="utf-8")
+
+    nav_views = [
+        part.split('"', 1)[0]
+        for part in index.split('data-nav="')[1:]
+    ]
+    assert nav_views == ["home", "explore", "findings", "about"], nav_views
+    # every destination is a hash route in the shell
+    for view in nav_views:
+        assert f'href="#/{view}"' in index
+    # older bookmarks (pre-redesign) keep working via a redirect map
+    legacy = js.split("const LEGACY = {", 1)[1].split("}", 1)[0]
+    for old, new in (("dashboard", "home"), ("explorer", "explore"),
+                     ("evaluation", "findings"), ("dataset", "explore")):
+        assert f"{old}: \"{new}\"" in legacy or f"{old}: '{new}'" in legacy, (old, new)
+    # progressive disclosure: technical details exist but behind summaries
+    assert "<details" in js and "Technical details" in js
+    # the redesign must not surface provenance digests in primary copy:
+    # they may appear only inside the technical appendix block
+    primary = js.split("async function renderFindings")[0]
+    assert "plan_digest" not in primary and "sha256" not in primary.lower()
+
+
+def test_production_auroc_display_contract() -> None:
+    """The production P2 AUROC must display exactly as reported:
+    0.643 at three decimals, with the full recorded value preserved
+    verbatim from the API — never re-derived or overwritten client-side."""
+    recorded = 0.6426764758557276
+    assert f"{recorded:.3f}" == "0.643"
+    assert str(recorded) == "0.6426764758557276"
+
+    js = (Path(__file__).resolve().parents[2] / "app" / "static" / "app.js") \
+        .read_text(encoding="utf-8")
+    # the full precision line renders the API value verbatim
+    assert "String(p2.auroc)" in js
+    # the hero number is the 3-decimal rounding of that same value
+    assert "auroc.toFixed(3)" in js
+    # no hardcoded research numbers anywhere in the frontend: the recorded
+    # AUROC always comes from /api/evaluation (fixtures are marked as demo)
+    assert "0.6426764758557276" not in js
+    assert "0.643" not in js
