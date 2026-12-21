@@ -45,6 +45,7 @@ from m1.dataset.adapter import (
     MetadataDecoder,
     SplitResolution,
 )
+from m1.dataset.images import ImageProvider, NpzMemberImageProvider
 from m1.dataset.records import CanonicalRecord, canonicalize_record
 from m1.dataset.registry import DatasetError
 from m1.dataset.spec import (
@@ -548,6 +549,16 @@ class FairVLMedAdapter:
             canonical_record_from_image_record(record, spec=self.spec)
             for record in self.load_records(root, allow_val=allow_val)
         ]
+
+    def image_provider(self) -> ImageProvider:
+        """WP4 provider view of this adapter: NPZ member ``slo_fundus``, spec-driven.
+
+        Additive concrete method (protocol unchanged). The injected reader
+        is the same one :meth:`read_image` uses; with none wired, the
+        provider's ``load`` refuses naming the injection, exactly as
+        ``read_image`` does.
+        """
+        return NpzMemberImageProvider(self.spec, self._read_image)
 
     # -------------------------------------------------- injected decodes
     def read_image(self, path: Path) -> object:
