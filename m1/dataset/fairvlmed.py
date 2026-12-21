@@ -45,6 +45,7 @@ from m1.dataset.adapter import (
     MetadataDecoder,
     SplitResolution,
 )
+from m1.dataset.records import CanonicalRecord, canonicalize_record
 from m1.dataset.registry import DatasetError
 from m1.dataset.spec import (
     ArtifactLayout,
@@ -294,6 +295,38 @@ ANNOTATION_FILES: tuple[str, ...] = ("data_summary.csv",)
 SPLIT_FILE_NAME = "split_files.csv"
 
 
+def canonical_record_from_image_record(
+    record: ImageRecord, *, spec: DatasetSpec = FAIRVLMED
+) -> CanonicalRecord:
+    """Bridge one legacy :class:`~m1.data.schema.ImageRecord` to its WP2 canonical form.
+
+    Mapping (FairVLMed-specific knowledge, kept here): the ``glaucoma``
+    attribute is the declared label; ``gender``/``race``/``ethnicity``/
+    ``language`` attributes are the subgroup metadata (already the verbatim
+    annotation strings — the spec's integer codebooks apply at NPZ decode
+    time, not to these strings, and undocumented values pass through
+    unchanged). ``age``/``marital_status`` are not retained by the legacy
+    loader, so they decode as missing — stated, not hidden. ``image_ref``
+    is None because :meth:`FairVLMedAdapter.load_records`' reader does not
+    retain the per-record filename (the annotation path is its
+    ``source_file``).
+    """
+    return canonicalize_record(
+        spec,
+        record_id=record.item_id,
+        split=record.split,
+        image_ref=None,
+        metadata={
+            "gender": record.gender,
+            "race": record.race,
+            "ethnicity": record.ethnicity,
+            "language": record.language,
+        },
+        labels={"glaucoma": record.glaucoma},
+        label_source="annotation:data_summary.csv",
+    )
+
+
 class FairVLMedAdapter:
     """``DatasetAdapter`` for Harvard-FairVLMed (Phase 2, Stage 2).
 
@@ -501,6 +534,20 @@ class FairVLMedAdapter:
                 pass
         # Provenance names the real dataset file, not the bridge's temp doc.
         return [replace(r, source_file=str(annotation)) for r in records]
+
+    def load_canonical_records(
+        self, root: Path, *, allow_val: bool = True
+    ) -> list[CanonicalRecord]:
+        """WP2 canonical view of :meth:`load_records` — same rows, spec vocabulary.
+
+        Additive convenience on the concrete adapter (the protocol is
+        unchanged): each legacy record is bridged by
+        :func:`canonical_record_from_image_record`.
+        """
+        return [
+            canonical_record_from_image_record(record, spec=self.spec)
+            for record in self.load_records(root, allow_val=allow_val)
+        ]
 
     # -------------------------------------------------- injected decodes
     def read_image(self, path: Path) -> object:

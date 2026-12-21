@@ -48,6 +48,9 @@ class Bundle:
     #: The embedding binding provenance and validation are stated against
     #: (defaults to the FairVLMed spec; injected by ``build_bundle``).
     embedding: EmbeddingSpec = FAIRVLMED.embedding
+    #: WP7: the dataset whose artefacts these are, recorded in provenance.
+    #: Defaults to FairVLMed so existing constructions are unchanged.
+    dataset_id: str = FAIRVLMED.dataset_id
 
     # ------------------------------------------------------------------ views
     @property
@@ -88,6 +91,7 @@ class Bundle:
             }
         return {
             "schema": BUNDLE_SCHEMA,
+            "dataset_id": self.dataset_id,
             "embed_dim": self.embedding.dim,
             "embed_dtype": self.embedding.dtype,
             "embed_tol": self.embedding.tol,
@@ -131,6 +135,7 @@ def build_bundle(
     text_spec: ArtifactSpec | None = None,
     check_values: bool = True,
     embedding: EmbeddingSpec = FAIRVLMED.embedding,
+    dataset_id: str = FAIRVLMED.dataset_id,
 ) -> Bundle:
     """Inspect, reconcile and bundle. Any deviation raises before a run can start."""
     if not records_sha256:
@@ -171,4 +176,5 @@ def build_bundle(
         records_path=records_path,
         records_sha256=records_sha256,
         embedding=embedding,
+        dataset_id=dataset_id,
     )

@@ -248,6 +248,7 @@ class S4Driver:
         wall_clock_s: float = 0.0,
         peak_rss_mb: float = 0.0,
         boundary_tie_count: int = 0,
+        dataset_id: str | None = None,
     ) -> RetrievalRunRecord:
         record = make_record(
             track=self.plan.track,
@@ -263,6 +264,7 @@ class S4Driver:
             wall_clock_s=wall_clock_s,
             peak_rss_mb=peak_rss_mb,
             boundary_tie_count=boundary_tie_count,
+            dataset_id=dataset_id,
         )
         if self.ledger is not None:
             self.ledger.append(record)
@@ -298,6 +300,7 @@ def make_record(
     wall_clock_s: float = 0.0,
     peak_rss_mb: float = 0.0,
     boundary_tie_count: int = 0,
+    dataset_id: str | None = None,
 ) -> RetrievalRunRecord:
     """Assemble a record from a bundle provenance block, validating before return."""
     from m1.experiment.retrieval_run import (
@@ -353,6 +356,12 @@ def make_record(
         boundary_tie_count=int(boundary_tie_count),
         wall_clock_s=float(wall_clock_s),
         peak_rss_mb=float(peak_rss_mb),
+        # WP7 identity: explicit kwarg wins, then the provenance block
+        # (Bundle.provenance carries it), then the FairVLMed default the
+        # pre-WP7 records were made under.
+        dataset_id=str(
+            dataset_id or provenance.get("dataset_id") or FAIRVLMED.dataset_id
+        ),
     )
 
     text = provenance.get("text_emb")

@@ -36,8 +36,27 @@ from m1.dataset.adapter import (
     SplitResolution,
     validate_capabilities,
 )
-from m1.dataset.fairvlmed import FAIRVLMED, FairVLMedAdapter
+from m1.dataset.fairvlmed import (
+    FAIRVLMED,
+    FairVLMedAdapter,
+    canonical_record_from_image_record,
+)
+from m1.dataset.records import (
+    CanonicalRecord,
+    CanonicalRecordError,
+    MetadataValue,
+    canonical_split_name,
+    canonicalize_record,
+    canonicalize_rows,
+    decode_label_value,
+    decode_metadata_value,
+)
 from m1.dataset.registry import DatasetError, DatasetRegistry
+from m1.dataset.sources import (
+    AuditCheck,
+    SourceAudit,
+    audit_dataset_sources,
+)
 from m1.dataset.spec import (
     SPEC_CONTRACT_VERSION,
     SpecValidationError,
@@ -97,6 +116,9 @@ def build_adapter(
 
 __all__ = [
     "ADAPTER_TYPES",
+    "AuditCheck",
+    "CanonicalRecord",
+    "CanonicalRecordError",
     "CAPABILITY_COLUMN_LABELS",
     "CAPABILITY_COLUMN_SPLITS",
     "CAPABILITY_CSV_ANNOTATIONS",
@@ -135,12 +157,21 @@ __all__ = [
     "MetadataDecoder",
     "MetadataField",
     "MetadataSchema",
+    "MetadataValue",
     "REGISTRY",
     "RetrievalConfig",
+    "SourceAudit",
     "SplitResolution",
     "SplitSpec",
     "TaskSpec",
+    "audit_dataset_sources",
     "build_adapter",
+    "canonical_record_from_image_record",
+    "canonical_split_name",
+    "canonicalize_record",
+    "canonicalize_rows",
+    "decode_label_value",
+    "decode_metadata_value",
     "validate_capabilities",
     "validate_dataset_spec",
 ]

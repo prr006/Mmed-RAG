@@ -148,6 +148,9 @@ class RetrievalRunRecord:
     duplicate_summary_collisions: Mapping[str, object] | None = None
     wall_clock_s: float = 0.0
     peak_rss_mb: float = 0.0
+    #: WP7: dataset identity recorded with the run. Defaulted so payloads
+    #: written before WP7 (which lack the key) still parse via ``from_dict``.
+    dataset_id: str = FAIRVLMED.dataset_id
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -181,6 +184,11 @@ class RetrievalRunRecord:
                     data[key] = target(**value)  # type: ignore[arg-type]
         if isinstance(data.get("k_grid"), list):
             data["k_grid"] = tuple(int(x) for x in data["k_grid"])
+        # WP7: payloads written before dataset identity was recorded have no
+        # dataset_id key; default to the FairVLMed identity they were made
+        # under rather than refusing every historical record. All other
+        # fields keep the strict missing-field refusal below.
+        data.setdefault("dataset_id", FAIRVLMED.dataset_id)
         known = {f.name for f in fields(cls)}
         missing = sorted(known - set(data))
         if missing:
@@ -213,6 +221,8 @@ def validate_retrieval_record(record: RetrievalRunRecord) -> list[str]:
 
     if record.schema != config.RETRIEVAL_SCHEMA:
         v.append(f"schema {record.schema!r} != {config.RETRIEVAL_SCHEMA!r}")
+    if not isinstance(record.dataset_id, str) or not record.dataset_id.strip():
+        v.append(f"dataset_id {record.dataset_id!r} must be a non-empty string (WP7)")
     if record.track not in TRACKS:
         v.append(f"track {record.track!r} not in {TRACKS}")
     if record.arm not in ARMS:
