@@ -129,6 +129,16 @@ def register_explorer_routes(app: Any, service: ExplorerService) -> None:
     def api_dataset_stats() -> dict:
         return _map_errors(service.dataset_stats)
 
+    @app.get("/api/dataset/descriptor")
+    def api_dataset_descriptor() -> dict:
+        # WP8: spec-derived dataset descriptor (identity, splits, metadata
+        # codebooks, labels/kinds, WP5 binding, WP6 tasks). Spec-only:
+        # no artifact I/O, so this endpoint answers even on a bare tree.
+        data = _map_errors(service.dataset_descriptor)
+        return Response(
+            content=_json(data), media_type="application/json", headers=JSON_HEADERS
+        )
+
 
 def _json(data: Any) -> bytes:
     import json

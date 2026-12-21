@@ -159,7 +159,12 @@ class NpzMemberImageProvider:
     :class:`~m1.dataset.fairvlmed.FairVLMedAdapter`).
     """
 
-    def __init__(self, spec: DatasetSpec, reader: NpzMemberReader | None = None) -> None:
+    def __init__(
+        self,
+        spec: DatasetSpec,
+        reader: NpzMemberReader | None = None,
+        root: str | Path | None = None,
+    ) -> None:
         if spec.image.container != "npz":
             raise ImageProviderError(
                 f"dataset {spec.dataset_id!r}: NpzMemberImageProvider needs container "
@@ -167,6 +172,7 @@ class NpzMemberImageProvider:
             )
         self.spec = spec
         self._reader = reader
+        self._root = None if root is None else Path(root)
 
     def load(self, ref: str | Path) -> DecodedImage:
         if self._reader is None:
@@ -176,6 +182,8 @@ class NpzMemberImageProvider:
                 "construction (e.g. app.npz_image.read_image_member)"
             )
         target = Path(ref)
+        if not target.is_absolute() and self._root is not None:
+            target = self._root / target
         if not target.is_file():
             raise ImageProviderError(
                 f"dataset {self.spec.dataset_id!r}: image record {target} does not exist"
@@ -272,7 +280,7 @@ def build_image_provider(
                 f"dataset {spec.dataset_id!r}: container 'npz' requires "
                 "npz_reader=(path, member) -> payload"
             )
-        return NpzMemberImageProvider(spec, npz_reader)
+        return NpzMemberImageProvider(spec, npz_reader, root=root)
     if container == "file-images":
         if root is None:
             raise ImageProviderError(

@@ -87,6 +87,57 @@ def multilabel_subset_accuracy(
     return exact / len(true_rows)
 
 
+def _paired_codes(
+    y_true: Sequence[Any], y_pred: Sequence[Any]
+) -> tuple[list[Any], list[Any]]:
+    if len(y_true) != len(y_pred):
+        raise TaskRegistryError(
+            f"y_true/y_pred length mismatch: {len(y_true)} != {len(y_pred)}"
+        )
+    if not y_true:
+        raise TaskRegistryError("no rows to score — refusing to invent a value")
+    return list(y_true), list(y_pred)
+
+
+def _f1_for_class(y_true: Sequence[Any], y_pred: Sequence[Any], cls: Any) -> float:
+    tp = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p == cls)
+    fp = sum(1 for t, p in zip(y_true, y_pred) if t != cls and p == cls)
+    fn = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p != cls)
+    if tp == 0:
+        return 0.0
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    return 0.0 if precision + recall == 0 else 2 * precision * recall / (precision + recall)
+
+
+def multiclass_macro_f1(y_true: Sequence[Any], y_pred: Sequence[Any]) -> float:
+    """Mean per-class F1 over the classes present in ``y_true`` (any hashable codes).
+
+    WP8 correction: :func:`m1.eval.metrics.macro_f1` is binary-only
+    (classes 0/1 hard-coded), so the registry's macro-F1 descriptor points
+    here. On binary 0/1 data the values agree with the legacy function.
+    """
+    true_list, pred_list = _paired_codes(y_true, y_pred)
+    classes = sorted(set(true_list), key=repr)
+    return sum(_f1_for_class(true_list, pred_list, cls) for cls in classes) / len(classes)
+
+
+def multiclass_balanced_accuracy(y_true: Sequence[Any], y_pred: Sequence[Any]) -> float:
+    """Mean per-class recall over the classes present in ``y_true``.
+
+    Same WP8 correction as :func:`multiclass_macro_f1` (the legacy
+    ``balanced_accuracy`` hard-codes classes 0/1 and raises when one is
+    absent; here absent classes simply do not enter the mean).
+    """
+    true_list, pred_list = _paired_codes(y_true, y_pred)
+    classes = sorted(set(true_list), key=repr)
+    recalls = []
+    for cls in classes:
+        idx = [i for i, t in enumerate(true_list) if t == cls]
+        recalls.append(sum(1 for i in idx if pred_list[i] == cls) / len(idx))
+    return sum(recalls) / len(recalls)
+
+
 # --------------------------------------------------------------------------- #
 # Registry
 # --------------------------------------------------------------------------- #
@@ -164,11 +215,11 @@ def default_registry() -> MetricRegistry:
             ),
             MetricDescriptor(
                 "balanced_accuracy", "classification",
-                frozenset({"binary", "multiclass"}), _metrics.balanced_accuracy,
+                frozenset({"binary", "multiclass"}), multiclass_balanced_accuracy,
             ),
             MetricDescriptor(
                 "macro-F1", "classification",
-                frozenset({"binary", "multiclass"}), _metrics.macro_f1,
+                frozenset({"binary", "multiclass"}), multiclass_macro_f1,
             ),
             MetricDescriptor(
                 "hamming_loss", "multilabel", frozenset({"multilabel"}),

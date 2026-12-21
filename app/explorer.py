@@ -31,7 +31,15 @@ from typing import Any, Mapping, Sequence
 from app import npz_image
 from app import png as pngmod
 from app.settings import Settings, load_settings
-from m1.dataset import FAIRVLMED, DatasetAdapter, build_adapter
+from m1.dataset import (
+    FAIRVLMED,
+    REGISTRY,
+    DatasetAdapter,
+    build_adapter,
+    describe_binding,
+)
+from m1.dataset.images import ImageProviderError
+from m1.eval.tasks import TaskRegistryError, declared_task_contracts
 
 # ---------------------------------------------------------------------------
 # Spec-backed aliases (Phase 2 Stage 3). The single home for dataset facts
@@ -70,7 +78,9 @@ FAIRVLMED_CODES: dict[str, dict[int, str]] = FAIRVLMED.metadata.codebooks()
 AGE_MIN, AGE_MAX = FAIRVLMED.metadata.age_min, FAIRVLMED.metadata.age_max
 
 
-def _validate_age(value: str | int | float) -> int | dict[str, str]:
+def _validate_age(
+    value: str | int | float, age_min: int = AGE_MIN, age_max: int = AGE_MAX
+) -> int | dict[str, str]:
     """Validate one recorded age; return an int or an explicit error entry.
 
     Text ages from the real dataset (``"62"``) are accepted only when they
@@ -96,15 +106,19 @@ def _validate_age(value: str | int | float) -> int | dict[str, str]:
         number = int(value)
     else:
         number = int(value)
-    if not (AGE_MIN <= number <= AGE_MAX):
+    if not (age_min <= number <= age_max):
         return {
             "error": f"age {number} is outside the plausible range "
-                     f"{AGE_MIN}–{AGE_MAX} — recorded value quoted here"
+                     f"{age_min}–{age_max} — recorded value quoted here"
         }
     return number
 
 
-def _decode_categorical(key: str, value: str | int | float) -> str | int | dict[str, str] | None:
+def _decode_categorical(
+    key: str,
+    value: str | int | float,
+    codebooks: dict[str, dict[int, str]] | None = None,
+) -> str | int | dict[str, str] | None:
     """Decode one demographic category field.
 
     * text values (the demo fixture stores words) pass through unchanged;
@@ -123,14 +137,17 @@ def _decode_categorical(key: str, value: str | int | float) -> str | int | dict[
             }
         value = int(value)
     code = int(value)
-    return FAIRVLMED_CODES.get(key, {}).get(code, code)
+    return (codebooks or FAIRVLMED_CODES).get(key, {}).get(code, code)
 
 
-def decode_record_metadata(path: str | Path) -> dict[str, Any]:
-    """Decode the six demographic members of one FairVLMed NPZ.
+def decode_record_metadata(path: str | Path, spec=FAIRVLMED) -> dict[str, Any]:
+    """Decode the demographic members of one record NPZ, spec-driven (WP8).
 
-    Returns the stable six-key mapping the API exposes (only on explicit
-    ``meta=1`` requests):
+    ``spec`` defaults to FairVLMed (the historical behaviour); the service
+    passes its registered dataset's spec so members, aliases, codebooks
+    and age bounds all come from the one owner. Returns the stable
+    field-name mapping the API exposes (only on explicit ``meta=1``
+    requests):
 
     * decoded value (``str``/``int``) when present and valid,
     * ``None`` when the member is absent from this record — shown as
@@ -142,10 +159,13 @@ def decode_record_metadata(path: str | Path) -> dict[str, Any]:
     Member lookup follows :data:`META_MEMBER_ALIASES` (real dataset name
     first, fixture alias second).
     """
+    aliases = spec.metadata.aliases()
+    codebooks = spec.metadata.codebooks()
     result: dict[str, Any] = {}
-    for key in META_MEMBERS:
+    for field in spec.metadata.fields:
+        key = field.name
         result[key] = None
-        for member in META_MEMBER_ALIASES[key]:
+        for member in aliases[key]:
             try:
                 raw_value = npz_image.read_scalar_member(path, member)
             except npz_image.MemberMissing:
@@ -157,9 +177,11 @@ def decode_record_metadata(path: str | Path) -> dict[str, Any]:
                 result[key] = None  # present but empty → not recorded
                 break
             if key == "age":
-                result[key] = _validate_age(raw_value)
+                result[key] = _validate_age(
+                    raw_value, spec.metadata.age_min, spec.metadata.age_max
+                )
             else:
-                result[key] = _decode_categorical(key, raw_value)
+                result[key] = _decode_categorical(key, raw_value, codebooks)
             break
     return result
 
@@ -248,14 +270,22 @@ class ExplorerService:
         # spec; by default it is built for settings.dataset_id with this
         # application's decode seams injected (D21 — m1 never imports app).
         # Construction loads no artifacts — the lazy rule still holds.
+        # WP8: the metadata decoder is bound to the *registered* spec (not
+        # the module-level FairVLMed constants) so a future dataset's
+        # members/codebooks drive decoding; FairVLMed values are identical.
         if adapter is None:
+            registered_spec = REGISTRY.get(self.settings.dataset_id)
             adapter = build_adapter(
                 self.settings.dataset_id,
                 read_image=npz_image.read_image_member,
-                decode_metadata=decode_record_metadata,
+                decode_metadata=(
+                    lambda path: decode_record_metadata(path, registered_spec)
+                ),
             )
         self.adapter = adapter
         self.spec = adapter.spec
+        self._provider = None
+        self._descriptor: dict[str, Any] | None = None
         # Reentrant: an _ensure_* loader may call another (labels → records)
         # while holding the same lock on this thread.
         self._lock = threading.RLock()
@@ -687,7 +717,8 @@ class ExplorerService:
             detail["metadata"] = self._metadata_for(rec)
             label = self._label_for(rec)
             if label is not None:
-                detail["glaucoma_label"] = label
+                detail["glaucoma_label"] = label          # legacy key (unchanged)
+                detail["label"] = self._generic_label(label)  # WP8 generic companion
         return detail
 
     def record_detail(self, row: int, *, meta: bool = False) -> dict[str, Any]:
@@ -709,7 +740,8 @@ class ExplorerService:
             detail["metadata"] = self._metadata_for(rec)
             label = self._label_for(rec)
             if label is not None:
-                detail["glaucoma_label"] = label
+                detail["glaucoma_label"] = label          # legacy key (unchanged)
+                detail["label"] = self._generic_label(label)  # WP8 generic companion
         return detail
 
     def ranking(self, row: int, *, k: int = 5, meta: bool = False) -> dict[str, Any]:
@@ -742,7 +774,8 @@ class ExplorerService:
             if corpus_labels is not None:
                 label = corpus_labels.get(nrec.filename)
                 if label is not None:
-                    item["glaucoma_label"] = label
+                    item["glaucoma_label"] = label          # legacy key (unchanged)
+                    item["label"] = self._generic_label(label)
             if meta:
                 item["metadata"] = self._metadata_for(nrec)
             neighbors.append(item)
@@ -759,15 +792,32 @@ class ExplorerService:
         }
 
     # --------------------------------------------------------------- images
+    def _image_provider(self):
+        """WP4 provider for this adapter, built once (WP8 runtime wiring).
+
+        Adapters implementing ``image_provider()`` (FairVLMed today) are
+        served through the dataset-independent contract; other adapters
+        fall back to ``read_image`` — same payload either way.
+        """
+        if self._provider is None:
+            factory = getattr(self.adapter, "image_provider", None)
+            self._provider = factory() if callable(factory) else False
+        return self._provider or None
+
     @functools.lru_cache(maxsize=512)
     def _png_for(self, row: int, size: str) -> bytes:
         rec = self.record(row)
         if not rec.path.is_file():
             raise ExplorerNotFound(f"image file for row {row} is missing: {rec.path}")
         try:
-            # Adapter seam: member comes from the spec, reader is injected.
-            width, height, pixels = self.adapter.read_image(rec.path)
-        except npz_image.ImageReadError as exc:
+            # WP4 seam: provider (spec member + injected reader) when the
+            # adapter offers one; the FairVLMed payload tuple is unchanged.
+            provider = self._image_provider()
+            if provider is not None:
+                width, height, pixels = provider.load(rec.path).payload
+            else:
+                width, height, pixels = self.adapter.read_image(rec.path)
+        except (npz_image.ImageReadError, ImageProviderError) as exc:
             raise ExplorerUnavailable(str(exc)) from None
         try:
             if size == "thumb":
@@ -800,7 +850,147 @@ class ExplorerService:
                 return mapping[rec.filename]
         return None
 
+    def _generic_label(self, code: int) -> dict[str, Any] | None:
+        """WP8 generic companion to the legacy ``glaucoma_label`` key.
+
+        Same value, spec vocabulary: the primary declared label's name,
+        kind, and verified meaning (``None`` meaning = undocumented code,
+        never guessed). Additive — legacy keys are unchanged everywhere.
+        """
+        if not self.spec.labels:
+            return None
+        label_spec = self.spec.labels[0]
+        meaning = None
+        if label_spec.codebook:
+            meaning = label_spec.codebook.get(code)
+        if meaning is None and label_spec.string_codebook:
+            meaning = label_spec.string_codebook.get(str(code))
+        return {
+            "name": label_spec.name,
+            "code": code,
+            "meaning": meaning,
+            "kind": label_spec.kind,
+        }
+
     # --------------------------------------------------------------- dataset
+    def dataset_descriptor(self) -> dict[str, Any]:
+        """WP8: the served dataset described entirely from its WP1 spec.
+
+        Identity, splits, metadata fields (with verified codebooks), labels
+        (with kinds and meanings), image layout, WP5 binding, and WP6 task
+        contracts — no dataset literal appears here, so the same payload
+        shape serves any registered dataset. Computed from the spec only
+        (no artifact I/O); cached per service instance.
+        """
+        if self._descriptor is not None:
+            return self._descriptor
+        spec = self.spec
+        splits = []
+        for canonical in (spec.splits.train, spec.splits.validation, spec.splits.test):
+            short = SPLIT_ALIASES.get(canonical, canonical)
+            splits.append(
+                {
+                    "canonical": canonical,
+                    "label": (
+                        spec.splits.display_names.get(canonical)
+                        or SPLIT_LABELS.get(short)
+                        or canonical
+                    ),
+                    "reserved": canonical in spec.splits.reserved,
+                }
+            )
+        try:
+            capabilities = sorted(self.adapter.capabilities)
+        except TypeError:
+            capabilities = sorted(str(c) for c in self.adapter.capabilities)
+        binding = describe_binding(spec)
+        descriptor: dict[str, Any] = {
+            "dataset_id": spec.dataset_id,
+            "contract_version": spec.contract_version,
+            "display_name": spec.display_name,
+            "modality": spec.modality,
+            "license": {
+                "name": spec.license.name,
+                "url": spec.license.url,
+                "terms": spec.license.terms,
+            },
+            "capabilities": capabilities,
+            "splits": splits,
+            "metadata_fields": [
+                {
+                    "name": field.name,
+                    "display_label": field.display_label or field.name,
+                    "kind": field.kind,
+                    "value_type": field.value_type,
+                    "subgroup": field.subgroup,
+                    "codebook": (
+                        {str(k): v for k, v in field.codebook.items()}
+                        if field.codebook
+                        else None
+                    ),
+                    "string_codebook": (
+                        dict(field.string_codebook) if field.string_codebook else None
+                    ),
+                }
+                for field in spec.metadata.fields
+            ],
+            "labels": [
+                {
+                    "name": label.name,
+                    "display_name": label.display_name or label.name,
+                    "kind": label.kind,
+                    "role": label.role,
+                    "codebook": (
+                        {str(k): v for k, v in label.codebook.items()}
+                        if label.codebook
+                        else None
+                    ),
+                    "string_codebook": (
+                        dict(label.string_codebook) if label.string_codebook else None
+                    ),
+                    "positive_codes": [str(c) for c in label.positive_codes],
+                    "negative_codes": [str(c) for c in label.negative_codes],
+                }
+                for label in spec.labels
+            ],
+            "image": {
+                "member": spec.image.member,
+                "dtype": spec.image.dtype,
+                "dims": spec.image.dims,
+                "shape": list(spec.image.shape) if spec.image.shape else None,
+                "description": spec.image.description,
+                "container": spec.image.container,
+                "channels": spec.image.channels,
+                "channel_order": spec.image.channel_order,
+            },
+            "embedding": binding["embedding"],
+            "retrieval": binding["retrieval"],
+            "codebook_source": spec.metadata.codebook_source,
+            "research_notes": list(spec.research_notes),
+        }
+        try:
+            contracts = declared_task_contracts(spec)
+        except TaskRegistryError as exc:
+            descriptor["tasks"] = []
+            descriptor["tasks_error"] = str(exc)
+        else:
+            descriptor["tasks"] = [
+                {
+                    "task_id": c.task_id,
+                    "kind": c.kind,
+                    "query_split": c.query_split,
+                    "corpus_split": c.corpus_split,
+                    "label_name": c.label_name,
+                    "label_kind": c.label_kind,
+                    "metrics": list(c.metric_names()),
+                    "claim_scope": c.claim_scope,
+                    "deferred": c.deferred,
+                }
+                for c in contracts
+            ]
+        self._descriptor = descriptor
+        return descriptor
+
     def dataset_items(
         self, *, split: str = "", search: str = "", offset: int = 0, limit: int = 50
     ) -> dict[str, Any]:
@@ -831,7 +1021,8 @@ class ExplorerService:
                 "thumb_url": f"/api/images/{rec.row}?size=thumb",
             }
             if label_map and rec.filename in label_map:
-                item["glaucoma_label"] = label_map[rec.filename]
+                item["glaucoma_label"] = label_map[rec.filename]  # legacy key
+                item["label"] = self._generic_label(label_map[rec.filename])
             items.append(item)
         return {"total": len(matched), "offset": offset, "limit": limit, "items": items}
 
@@ -873,6 +1064,23 @@ class ExplorerService:
             }
         else:
             stats["label_distribution"] = None
+        if corpus_labels is not None and self.spec.labels:
+            # WP8 generic companion (additive): per-code counts under the
+            # primary label's spec name/kind; legacy keys above unchanged.
+            def _counts(mapping: Mapping[str, int]) -> dict[str, int]:
+                counts: dict[str, int] = {}
+                for code in mapping.values():
+                    counts[str(code)] = counts.get(str(code), 0) + 1
+                return counts
+
+            primary = self.spec.labels[0]
+            stats["labels"] = {
+                primary.name: {
+                    "kind": primary.kind,
+                    "train": _counts(corpus_labels),
+                    "test": _counts(test_labels) if test_labels else None,
+                }
+            }
         return stats
 
     # ------------------------------------------------------------ evaluation
@@ -958,7 +1166,15 @@ class ExplorerService:
                 }
                 break
 
-        return {"p2": p2, "p1": p1, "records_total": len(records)}
+        return {
+            "p2": p2,
+            "p1": p1,
+            "records_total": len(records),
+            # WP8: identity + descriptor ride along (additive); the frozen
+            # provenance above is still passed through verbatim.
+            "dataset_id": self.spec.dataset_id,
+            "descriptor": self.dataset_descriptor(),
+        }
 
     # -------------------------------------------------------------- dashboard
     def dashboard(self) -> dict[str, Any]:
@@ -985,6 +1201,7 @@ class ExplorerService:
             p1 = {"present": False}
         return {
             "demo": self.settings.demo_mode,
+            "dataset_id": self.spec.dataset_id,
             "disclaimer": DISCLAIMER,
             "dataset": {
                 **stats,
@@ -1003,6 +1220,10 @@ class ExplorerService:
                     "terms": self.spec.license.terms,
                 },
                 "codebook_source": self.spec.metadata.codebook_source,
+                # WP8 (additive): full spec descriptor (identity, splits,
+                # metadata codebooks, labels/kinds, binding, tasks) so the
+                # frontend renders from the spec, not dataset literals.
+                "descriptor": self.dataset_descriptor(),
             },
             "embeddings": {
                 "path": self.files["embeddings_path"],
@@ -1032,7 +1253,11 @@ class ExplorerService:
     # ---------------------------------------------------------------- health
     def status(self) -> dict[str, Any]:
         """Cheap-ish startup probe for /api/health (loads what exists)."""
-        out: dict[str, Any] = {"ok": True, "demo": self.settings.demo_mode}
+        out: dict[str, Any] = {
+            "ok": True,
+            "demo": self.settings.demo_mode,
+            "dataset_id": self.spec.dataset_id,
+        }
         try:
             out["records"] = len(self._ensure_records())
             out["test_queries"] = len(self.split_rows("test"))

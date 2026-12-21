@@ -54,14 +54,44 @@ async function api(path) {
    every surface so one fetch feeds hero, stats, footer, About and zoom. */
 let _dashFacts = null;
 let _dashFactsP = null;
+/* WP8: the spec descriptor (dataset.descriptor) cached beside the facts so
+   synchronous renderers can read label meanings / split labels without
+   dataset literals. Null until the dashboard lands; every reader falls
+   back to the legacy dataset wording when it is absent. */
+let _descriptor = null;
 function dashFacts() {
   if (_dashFacts) return Promise.resolve(_dashFacts);
   if (!_dashFactsP) {
     _dashFactsP = api("/api/dashboard")
-      .then((d) => { _dashFacts = d; return d; })
+      .then((d) => {
+        _dashFacts = d;
+        _descriptor = (d && d.dataset && d.dataset.descriptor) || null;
+        return d;
+      })
       .catch((e) => { _dashFactsP = null; throw e; });
   }
   return _dashFactsP;
+}
+
+/* Display text for one stored label code: the payload's generic `label`
+   meaning (WP8 API companion) wins, then the descriptor's verified
+   codebook meaning, then the legacy binary wording. */
+function labelTextFor(code, payloadLabel) {
+  if (payloadLabel && payloadLabel.meaning != null) return payloadLabel.meaning;
+  const labels = (_descriptor && _descriptor.labels) || [];
+  const primary = labels[0];
+  if (primary && primary.codebook && primary.codebook[String(code)] != null) {
+    return primary.codebook[String(code)];
+  }
+  return code === 1 ? "glaucoma" : "no glaucoma";
+}
+
+/* "recorded <label> label" phrasing from the descriptor's primary label
+   display name; the legacy dataset wording is the fallback. */
+function recordedLabelPhrase() {
+  const labels = (_descriptor && _descriptor.labels) || [];
+  const display = labels[0] && labels[0].display_name;
+  return display ? `recorded ${String(display).toLowerCase()} label` : "recorded glaucoma label";
 }
 
 function datasetFacts(dash) {
@@ -136,6 +166,16 @@ function errorState(message, retry, { title = "Something didn’t load" } = {}) 
 
 const chipSplit = (split) => {
   const s = String(split || "").toLowerCase();
+  /* WP8: descriptor splits first (canonical name -> display label);
+     the legacy spelling-prefix chain is the fallback. */
+  const descSplits = (_descriptor && _descriptor.splits) || [];
+  const hit = descSplits.find((sp) => {
+    const c = String(sp.canonical || "").toLowerCase();
+    return c && (s === c || s.startsWith(c) || c.startsWith(s));
+  });
+  if (hit) {
+    return `<span class="chip chip-${String(hit.canonical).toLowerCase()}">${esc(hit.label)}</span>`;
+  }
   const cls = s.startsWith("train") ? "training" : s.startsWith("valid") ? "validation" : "test";
   const label = s.startsWith("train") ? "Training" : s.startsWith("valid") ? "Validation" : "Test";
   return `<span class="chip chip-${cls}">${label}</span>`;
@@ -801,7 +841,7 @@ function paintViewer() {
   const d = ex.detail;
   const testBadge = d.is_test_query ? `<span class="chip chip-accent">Held-out test image</span>` : "";
   const labelChip = d.glaucoma_label != null
-    ? `<span class="chip ${d.glaucoma_label === 1 ? "chip-accent" : ""}" title="Stored research label on this record — not a diagnosis">stored label: ${d.glaucoma_label === 1 ? "glaucoma" : "no glaucoma"}</span>`
+    ? `<span class="chip ${d.glaucoma_label === 1 ? "chip-accent" : ""}" title="Stored research label on this record — not a diagnosis">stored label: ${esc(labelTextFor(d.glaucoma_label, d.label))}</span>`
     : "";
   host.innerHTML = `
     <div class="frame">
@@ -861,7 +901,7 @@ function paintViewer() {
         <p class="faint" style="font-size:12.5px;margin-bottom:0">
           Demographic fields are sensitive: they appear only in this section and
           never in the main view. The stored label shown above is
-          <strong>the dataset’s recorded glaucoma label</strong> — an annotation
+          <strong>the dataset’s ${esc(recordedLabelPhrase())}</strong> — an annotation
           carried in the dataset’s label files for research evaluation, not a
           clinical diagnosis of any person.</p>`;
       fillMetaSource(body);
@@ -912,7 +952,7 @@ function paintSimilar() {
   }
   const queryLabel = ex.detail && ex.detail.glaucoma_label != null
     ? ex.detail.glaucoma_label : null;
-  const labelText = (v) => (v === 1 ? "glaucoma" : "no glaucoma");
+  const labelText = (v, p) => labelTextFor(v, p);
 
   host.innerHTML = `<div class="sim-grid">${neighbors.map((n) => {
     const nLabel = n.glaucoma_label != null ? n.glaucoma_label : null;
@@ -921,16 +961,16 @@ function paintSimilar() {
       const agrees = nLabel === queryLabel;
       labelLine = `
         <span class="sim-labels">
-          <span class="tag-recorded">recorded: ${labelText(nLabel)}</span>
+          <span class="tag-recorded">recorded: ${esc(labelText(nLabel, n.label))}</span>
           <span class="tag-agree ${agrees ? "agree" : "differ"}">${
             agrees ? "agrees with your image" : "differs from your image"}</span>
         </span>`;
     } else if (nLabel != null) {
-      labelLine = `<span class="sim-labels"><span class="tag-recorded">recorded: ${labelText(nLabel)}</span></span>`;
+      labelLine = `<span class="sim-labels"><span class="tag-recorded">recorded: ${esc(labelText(nLabel, n.label))}</span></span>`;
     }
     return `
     <button class="sim-card" type="button" data-row="${n.id}"
-      aria-label="Open match ${n.rank}: ${esc(n.filename)}${nLabel != null ? `, recorded ${labelText(nLabel)}` : ""}">
+      aria-label="Open match ${n.rank}: ${esc(n.filename)}${nLabel != null ? `, recorded ${esc(labelText(nLabel, n.label))}` : ""}">
       <span class="sim-img"><img src="${esc(n.thumb_url)}" alt="" loading="lazy"></span>
       <span class="sim-body">
         <span class="sim-rank">Match ${String(n.rank).padStart(2, "0")}
@@ -952,7 +992,7 @@ async function openMatch(row) {
   const queryLabel = ex.detail && ex.detail.glaucoma_label != null
     ? ex.detail.glaucoma_label : null;
   const nLabel = n && n.glaucoma_label != null ? n.glaucoma_label : null;
-  const labelText = (v) => (v === 1 ? "glaucoma" : "no glaucoma");
+  const labelText = (v, p) => labelTextFor(v, p);
   let agreementChip = "";
   if (nLabel != null && queryLabel != null) {
     const agrees = nLabel === queryLabel;
@@ -965,7 +1005,7 @@ async function openMatch(row) {
     <p class="modal-sub">
       ${n ? chipSplit(n.split) : ""}
       ${n ? `<span class="muted">visual similarity ${fmtScore(n.score)} to ${esc(queryName)}</span>` : ""}
-      ${nLabel != null ? `<span class="chip ${nLabel === 1 ? "chip-accent" : ""}">stored label: ${labelText(nLabel)}</span>` : ""}
+      ${nLabel != null ? `<span class="chip ${nLabel === 1 ? "chip-accent" : ""}">stored label: ${esc(labelText(nLabel, n.label))}</span>` : ""}
       ${agreementChip}
     </p>
     <div class="modal-zoom"><img src="/api/images/${row}?size=full" alt="Retinal photograph ${esc(n ? n.filename : `record ${row}`)}"></div>
@@ -1013,8 +1053,8 @@ async function openMatch(row) {
           ${full.glaucoma_label != null ? `
             <div class="callout callout-calm" style="margin-top:16px">
               <strong>Dataset’s recorded label</strong>
-              <p>This training record carries the dataset’s recorded glaucoma label
-                 (${full.glaucoma_label}) — a research annotation used only to measure
+              <p>This training record carries the dataset’s ${esc(recordedLabelPhrase())}
+                 (${full.label && full.label.meaning != null ? esc(full.label.meaning) : full.glaucoma_label}) — a research annotation used only to measure
                  the experiment afterwards. It is not a clinical diagnosis, and it
                  played no part in picking this match.</p>
             </div>` : ""}`;
