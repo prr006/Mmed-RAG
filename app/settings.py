@@ -86,13 +86,22 @@ class Settings:
         return path
 
     def explorer_files(self) -> dict[str, str]:
-        """Effective explorer paths: environment → Windows default → empty."""
+        """Effective explorer paths, exactly as configured.
+
+        Default resolution (environment → Windows default) happens once, in
+        :func:`load_settings`, so a loaded ``Settings`` already carries the
+        effective value. An explicitly empty path — ``Settings(embeddings_path=
+        "")`` or ``M1_APP_EMBEDDINGS=""`` — means *disabled* and is preserved
+        verbatim; it must never fall back to a real artifact path (a fallback
+        here would silently point synthetic fixtures at the production
+        embeddings file). Bare ``Settings()`` carries no paths at all.
+        """
         return {
-            "dataset_root": self.dataset_root or WINDOWS_DEFAULTS["dataset_root"],
-            "records_path": self.records_path or WINDOWS_DEFAULTS["records_path"],
-            "embeddings_path": self.embeddings_path or WINDOWS_DEFAULTS["embeddings_path"],
-            "p2_run_dir": self.p2_run_dir or WINDOWS_DEFAULTS["p2_run_dir"],
-            "p2_provenance": self.p2_provenance or WINDOWS_DEFAULTS["p2_provenance"],
+            "dataset_root": self.dataset_root,
+            "records_path": self.records_path,
+            "embeddings_path": self.embeddings_path,
+            "p2_run_dir": self.p2_run_dir,
+            "p2_provenance": self.p2_provenance,
             "p1_run_dir": self.p1_run_dir,
         }
 

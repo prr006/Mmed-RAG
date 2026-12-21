@@ -109,6 +109,91 @@ def test_settings_explorer_defaults_and_overrides() -> None:
     assert files["p2_run_dir"] == "/data/runs/p2"
 
 
+def test_explorer_files_preserves_explicit_empty_paths() -> None:
+    """An explicit empty path is an opt-out, never a trigger for defaults.
+
+    Regression: ``explorer_files`` used to fall back to WINDOWS_DEFAULTS for
+    every falsy field, so a synthetic fixture passing ``embeddings_path=""``
+    silently resolved to the production 10,000-row FairVLMed embeddings file
+    on an operator machine (row-count mismatch in dashboard tests).
+    """
+    settings = Settings(
+        dataset_root="/ds",
+        records_path="/ds/records.json",
+        embeddings_path="",
+        p2_run_dir="/runs/p2",
+        p2_provenance="",
+        p1_run_dir="",
+    )
+    files = settings.explorer_files()
+    assert files["embeddings_path"] == ""      # disabled stays disabled
+    assert files["p2_provenance"] == ""
+    assert files["p1_run_dir"] == ""
+    assert files["dataset_root"] == "/ds"      # non-empty values untouched
+    assert files["records_path"] == "/ds/records.json"
+    assert files["p2_run_dir"] == "/runs/p2"
+    # the explorer consumes "" as disabled, not as a path to probe
+    svc = ExplorerService(settings)
+    assert svc.files["embeddings_path"] == ""
+    assert svc._probe_embeddings_shape() is None
+
+
+def test_explicit_empty_opt_out_beats_existing_default_file() -> None:
+    """Operator-machine simulation: the *default* embeddings path exists and
+    is the wrong size; an explicit ``embeddings_path=""`` must still win.
+
+    Regression for three synthetic-fixture dashboard failures seen on a
+    Windows checkout: ``explorer_files()`` substituted WINDOWS_DEFAULTS for
+    the empty opt-out, the probe then saw the production 10,000-row file, and
+    ``_load_records`` refused the row-count mismatch against the fixture.
+    """
+    root = _fixture()
+    fake_default = Path(tempfile.mkdtemp(prefix="m1-app-fakedef-")) / "embeddings.npy"
+    fake_default.write_bytes(_npy_bytes("<f4", (10_000, 8), b""))
+    import app.settings as settings_mod
+
+    saved = settings_mod.WINDOWS_DEFAULTS["embeddings_path"]
+    settings_mod.WINDOWS_DEFAULTS["embeddings_path"] = str(fake_default)
+    try:
+        svc = _service(root, embeddings_path="")
+        assert svc.files["embeddings_path"] == ""
+        dash = svc.dashboard()          # must not raise the row-count refusal
+        stats = svc.dataset_stats()
+        assert dash["embeddings"]["path"] == ""
+        assert stats["records_total"] == 40
+        assert svc._probe_embeddings_shape() is None
+    finally:
+        settings_mod.WINDOWS_DEFAULTS["embeddings_path"] = saved
+
+
+def test_explorer_files_default_resolution_and_env_opt_out() -> None:
+    """Loaded-without-overrides → Windows defaults; explicit empty env → empty."""
+    loaded = load_settings(env={})
+    files = loaded.explorer_files()
+    assert files["dataset_root"] == WINDOWS_DEFAULTS["dataset_root"]
+    assert files["records_path"] == WINDOWS_DEFAULTS["records_path"]
+    assert files["embeddings_path"] == WINDOWS_DEFAULTS["embeddings_path"]
+    assert files["p2_run_dir"] == WINDOWS_DEFAULTS["p2_run_dir"]
+    assert files["p2_provenance"] == WINDOWS_DEFAULTS["p2_provenance"]
+    assert files["p1_run_dir"] == ""            # documented as optional
+
+    # an explicitly empty environment variable disables the knob …
+    optout = load_settings(
+        env={"M1_APP_EMBEDDINGS": "", "M1_APP_RECORDS": "", "M1_APP_P2_PROVENANCE": ""}
+    )
+    ofiles = optout.explorer_files()
+    assert ofiles["embeddings_path"] == ""
+    assert ofiles["records_path"] == ""
+    assert ofiles["p2_provenance"] == ""
+    # … while unset knobs still take the Windows defaults
+    assert ofiles["dataset_root"] == WINDOWS_DEFAULTS["dataset_root"]
+    assert ofiles["p2_run_dir"] == WINDOWS_DEFAULTS["p2_run_dir"]
+
+    # a bare Settings carries nothing: no path is invented for it
+    bare = Settings().explorer_files()
+    assert all(value == "" for value in bare.values())
+
+
 # --------------------------------------------------------------------------- #
 # image decoding + PNG encoding
 # --------------------------------------------------------------------------- #
