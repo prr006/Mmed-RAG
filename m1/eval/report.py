@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from m1.data.schema import M1Error
+from m1.dataset.fairvlmed import FAIRVLMED
 from m1.eval.retrieval_metrics import ENDPOINT_KEYS, split_summary
 from m1.experiment.retrieval_run import CLAIM_SCOPES
 
@@ -36,15 +37,22 @@ SECTION_ORDER: tuple[str, ...] = (
     "Artefacts",
 )
 
+#: Spec-backed counts rendered into the report prose. Formatting must stay
+#: byte-identical for FairVLMed ("7,000" / "2,000" / "713").
+_COUNTS = FAIRVLMED.eval.expected_counts
+_TRAIN_IMG = f"{_COUNTS['train_images']:,}"
+_TEST_IMG = f"{_COUNTS['test_images_full']:,}"
+_SUBSET_N = str(_COUNTS["test_images"])
+
 CLAIM_STATEMENTS: dict[str, str] = {
     "frozen_alignment": (
-        "P1 is a **frozen pretrained image-text alignment evaluation** over the 7,000 training "
+        f"P1 is a **frozen pretrained image-text alignment evaluation** over the {_TRAIN_IMG} training "
         "pairs. It is **not** cross-validation, **not** a held-out evaluation and **not** a "
         "generalization estimate: nothing is fitted, so nothing is held out."
     ),
     "knn_confirmatory": (
-        "P2 is the pre-registered confirmatory glaucoma endpoint: 7,000 training images as the "
-        "corpus, the 2,000 official test images as queries, rankings frozen before label access."
+        f"P2 is the pre-registered confirmatory glaucoma endpoint: {_TRAIN_IMG} training images as the "
+        f"corpus, the {_TEST_IMG} official test images as queries, rankings frozen before label access."
     ),
 }
 
@@ -112,8 +120,8 @@ def render_report(
     lines.append(CLAIM_STATEMENTS[claim])
     lines.append("")
     lines.append(
-        "The 713-image secondary endpoint is **inactive** (plan §17): deferred, not run, not "
-        "substituted, its provenance never invented. No 713 artefact is referenced anywhere in "
+        f"The {_SUBSET_N}-image secondary endpoint is **inactive** (plan §17): deferred, not run, not "
+        f"substituted, its provenance never invented. No {_SUBSET_N} artefact is referenced anywhere in "
         "this report, and no number here depends on one."
     )
     lines.append("")
@@ -211,7 +219,7 @@ def render_report(
         "K15 — required digests, no override",
         "K16 — shared dimension and precision",
         "D6 correction — `k > N` raises rather than clamping (X-C5)",
-        "U1 paired-only relevance · U2 no test-time P1 · U3 diagnostics only · U9 713 deferred",
+        f"U1 paired-only relevance · U2 no test-time P1 · U3 diagnostics only · U9 {_SUBSET_N} deferred",
     ):
         lines.append(f"- {item}")
     lines.append("")

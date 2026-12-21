@@ -37,6 +37,7 @@ from typing import Iterable, Mapping, Sequence
 
 from m1 import config
 from m1.data.schema import M1Error
+from m1.dataset.fairvlmed import FAIRVLMED
 
 
 class PartitionError(M1Error):
@@ -100,7 +101,16 @@ class TrainingSplit:
 
 
 #: Field/attribute markers that indicate an object is carrying per-item labels.
-_LABEL_MARKERS = ("label", "glaucoma", "target", "class_id", "ground_truth")
+#: Structural marker names that never belong in a training payload, plus
+#: every recorded-label name from the dataset spec (FairVLMed contributes
+#: "glaucoma"). The refusal set for FairVLMed is unchanged.
+_LABEL_MARKERS: tuple[str, ...] = (
+    "label",
+    "target",
+    "class_id",
+    "ground_truth",
+    *(f.name.casefold() for f in FAIRVLMED.labels),
+)
 
 
 def assert_label_free(payload: object, *, where: str = "training payload") -> None:

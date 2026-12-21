@@ -18,6 +18,8 @@ from typing import Sequence
 
 from m1 import config
 from m1.data.schema import M1Error
+from m1.dataset.fairvlmed import FAIRVLMED
+from m1.dataset.spec import EmbeddingSpec
 from m1.embedding.alignment import Records
 from m1.embedding.artifacts import ArtifactInfo, NumpyRequired, _numpy, row_values
 
@@ -57,13 +59,17 @@ class EmbeddingStore:
 
     artifact: ArtifactInfo
     records: Records
+    #: The embedding binding this payload must satisfy. Defaults to the
+    #: FairVLMed spec; inject another spec to validate another dataset's
+    #: payload without touching global configuration.
+    embedding: EmbeddingSpec = FAIRVLMED.embedding
     _split_index: dict[str, tuple[int, ...]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
-        if self.artifact.dim != config.EMBED_DIM:
+        if self.artifact.dim != self.embedding.dim:
             raise StoreError(
                 f"{self.artifact.role}: dim {self.artifact.dim} != EMBED_DIM "
-                f"{config.EMBED_DIM} (K16)"
+                f"{self.embedding.dim} (K16)"
             )
         if self.artifact.count != self.records.count:
             raise StoreError(

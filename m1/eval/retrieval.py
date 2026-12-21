@@ -25,8 +25,14 @@ from typing import Iterable, Mapping, Sequence
 
 from m1 import config
 from m1.data.schema import M1Error
+from m1.dataset.fairvlmed import FAIRVLMED
 from m1.embedding.alignment import Records
 from m1.eval.metrics import auroc
+
+#: The recorded label this evaluation reads (from the dataset spec — FairVLMed:
+#: "glaucoma"). Error messages and defaults derive from it, so a different spec
+#: never emits the wrong label name.
+LABEL_NAME: str = FAIRVLMED.labels[0].name if FAIRVLMED.labels else "label"
 
 P1_TRACK = "P1"
 P2_TRACK = "P2"
@@ -247,11 +253,14 @@ def glaucoma_fraction(
     corpus_labels: Mapping[int, int],
     *,
     k: int = config.PRIMARY_K,
+    label_name: str = LABEL_NAME,
 ) -> float:
-    """Fraction of the top-``k`` *training neighbours* whose glaucoma label is 1.
+    """Fraction of the top-``k`` *training neighbours* whose recorded label is 1.
 
-    Only neighbour labels are consulted: there is no parameter through which the
-    query's own label could enter, so the fraction cannot be contaminated by it.
+    ``label_name`` names the label in messages only (default: the spec's label —
+    FairVLMed: "glaucoma"). Only neighbour labels are consulted: there is no
+    parameter through which the query's own label could enter, so the fraction
+    cannot be contaminated by it.
     """
     if k < 1:
         raise RetrievalEvalError(f"k must be >= 1, got {k}")
@@ -261,7 +270,7 @@ def glaucoma_fraction(
     labels = []
     for item_id in neighbours:
         if item_id not in corpus_labels:
-            raise RetrievalEvalError(f"neighbour {item_id} has no glaucoma label")
+            raise RetrievalEvalError(f"neighbour {item_id} has no {label_name} label")
         labels.append(int(corpus_labels[item_id]))
     return sum(labels) / float(k)
 

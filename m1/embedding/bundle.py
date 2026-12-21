@@ -18,8 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from m1 import config
 from m1.data.schema import M1Error
+from m1.dataset.fairvlmed import FAIRVLMED
+from m1.dataset.spec import EmbeddingSpec
 from m1.embedding.alignment import Alignment, Records, build_alignment, parse_records
 from m1.embedding.artifacts import ArtifactInfo, ArtifactSpec, inspect_all
 from m1.embedding.store import EmbeddingStore
@@ -44,6 +45,9 @@ class Bundle:
     checkpoint_verified: bool
     records_path: str
     records_sha256: str
+    #: The embedding binding provenance and validation are stated against
+    #: (defaults to the FairVLMed spec; injected by ``build_bundle``).
+    embedding: EmbeddingSpec = FAIRVLMED.embedding
 
     # ------------------------------------------------------------------ views
     @property
@@ -84,9 +88,9 @@ class Bundle:
             }
         return {
             "schema": BUNDLE_SCHEMA,
-            "embed_dim": config.EMBED_DIM,
-            "embed_dtype": config.EMBED_DTYPE,
-            "embed_tol": config.EMBED_TOL,
+            "embed_dim": self.embedding.dim,
+            "embed_dtype": self.embedding.dtype,
+            "embed_tol": self.embedding.tol,
             "image_emb": image,
             "text_emb": text,
             "records": {
@@ -126,6 +130,7 @@ def build_bundle(
     checkpoint_verified: bool,
     text_spec: ArtifactSpec | None = None,
     check_values: bool = True,
+    embedding: EmbeddingSpec = FAIRVLMED.embedding,
 ) -> Bundle:
     """Inspect, reconcile and bundle. Any deviation raises before a run can start."""
     if not records_sha256:
@@ -146,14 +151,14 @@ def build_bundle(
             f"image payload has {image_info.count} rows but the records describe "
             f"{records.count} filenames"
         )
-    if text_info is not None and text_info.count != config.TEXT_COUNT:
+    if text_info is not None and text_info.count != embedding.text_count:
         raise BundleError(
             f"text payload has {text_info.count} rows; P1 requires TEXT_COUNT="
-            f"{config.TEXT_COUNT}"
+            f"{embedding.text_count}"
         )
 
     alignment = build_alignment(csv_rows, records)
-    store = EmbeddingStore(artifact=image_info, records=records)
+    store = EmbeddingStore(artifact=image_info, records=records, embedding=embedding)
 
     return Bundle(
         image=image_info,
@@ -165,4 +170,5 @@ def build_bundle(
         checkpoint_verified=bool(checkpoint_verified),
         records_path=records_path,
         records_sha256=records_sha256,
+        embedding=embedding,
     )

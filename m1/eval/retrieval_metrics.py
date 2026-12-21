@@ -18,7 +18,7 @@ from typing import Iterable, Mapping, Sequence
 from m1 import config
 from m1.data.schema import M1Error
 from m1.eval import metrics, ndcg
-from m1.eval.retrieval import Pair, Pooled, pooled_and_fold_means
+from m1.eval.retrieval import LABEL_NAME, Pair, Pooled, pooled_and_fold_means
 
 #: The only metrics allowed to appear in a confirmatory table (D18).
 ENDPOINT_KEYS: tuple[str, ...] = ("recall@1", "recall@5", "recall@10", "mrr@10")
@@ -140,8 +140,13 @@ def p2_knn_scores(
     *,
     queries: Iterable[str] | None = None,
     k: int = config.PRIMARY_K,
+    label_name: str = LABEL_NAME,
 ) -> dict[str, float]:
-    """Top-``k`` glaucoma fraction per query, from *corpus* labels only (D17)."""
+    """Top-``k`` recorded-label fraction per query, from *corpus* labels only (D17).
+
+    ``label_name`` names the label in messages only (default: the spec's label —
+    FairVLMed: "glaucoma").
+    """
     names = list(queries) if queries is not None else list(rankings)
     out: dict[str, float] = {}
     for name in names:
@@ -151,7 +156,7 @@ def p2_knn_scores(
             raise MetricsError(f"query {name!r} has only {len(ids)} neighbours for k={k}")
         missing = [i for i in ids if i not in corpus_labels]
         if missing:
-            raise MetricsError(f"query {name!r}: neighbour(s) {missing[:3]} have no glaucoma label")
+            raise MetricsError(f"query {name!r}: neighbour(s) {missing[:3]} have no {label_name} label")
         out[name] = sum(int(corpus_labels[i]) for i in ids) / float(k)
     return out
 

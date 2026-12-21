@@ -25,6 +25,7 @@ from typing import Mapping, Sequence
 
 from m1 import config
 from m1.data.schema import M1Error
+from m1.dataset.fairvlmed import FAIRVLMED
 from m1.eval import retrieval as ev
 from m1.eval import retrieval_metrics as rmetrics
 from m1.eval.retrieval import Pair, RankingFreeze
@@ -34,7 +35,12 @@ from m1.experiment.retrieval_run import (
     RetrievalRunRecord,
     validate_retrieval_record,
 )
-from m1.retrieval.rank_run import ChunkedRankRunner, RankingPlan, load_rankings
+from m1.retrieval.rank_run import (
+    RANKINGS_JSONL,
+    ChunkedRankRunner,
+    RankingPlan,
+    load_rankings,
+)
 
 
 class DriverError(M1Error):
@@ -97,10 +103,10 @@ class S4Driver:
             return {"state": "partial", **status}
         self.directory.mkdir(parents=True, exist_ok=True)
         meta = runner.finalize()
-        return {"state": "complete", "meta": meta, "path": str(self.directory / "rankings.jsonl")}
+        return {"state": "complete", "meta": meta, "path": str(self.directory / RANKINGS_JSONL)}
 
     def load(self) -> tuple[dict[str, list[tuple[int, float]]], dict]:
-        return load_rankings(self.directory / "rankings.jsonl")
+        return load_rankings(self.directory / RANKINGS_JSONL)
 
     # ------------------------------------------------------------------- P1
     def _validate_coverage(
@@ -365,7 +371,9 @@ def make_record(
                 array_sha256=text.get("array_sha256"),  # type: ignore[union-attr]
             ),
             tokenizer=TokenizerRef(
-                identifier=str(provenance.get("tokenizer_identifier", "open_clip:RN50")),
+                identifier=str(
+                    provenance.get("tokenizer_identifier", FAIRVLMED.embedding.tokenizer_id)
+                ),
                 context_length=int(provenance.get("tokenizer_context_length", config.TEXT_CONTEXT_LEN)),
                 expected_context_length=config.TEXT_CONTEXT_LEN,
             ),
@@ -378,7 +386,10 @@ def make_record(
 
 
 def write_summary(
-    directory: str | Path, summary: Mapping[str, object], *, name: str = "summary.json"
+    directory: str | Path,
+    summary: Mapping[str, object],
+    *,
+    name: str = FAIRVLMED.artifact_hints.summary,
 ) -> tuple[Path, str]:
     """Write ``summary.json`` and return ``(path, digest)``."""
     target = Path(directory) / name

@@ -18,6 +18,7 @@ from typing import Mapping, Sequence
 
 from m1 import config
 from m1.data.schema import M1Error
+from m1.dataset.fairvlmed import FAIRVLMED
 
 #: The only claim scopes a retrieval record may carry (D33).
 CLAIM_SCOPES: tuple[str, ...] = ("frozen_alignment", "knn_confirmatory")
@@ -28,8 +29,12 @@ ARMS: tuple[str, ...] = ("A", "B1", "B2", "C", "D")
 
 TRACKS: tuple[str, ...] = ("P1", "P2")
 
-#: Total rows the records file must reconcile (7,000 + 1,000 + 2,000).
-RECORD_TOTAL: int = 10_000
+#: Total rows the records file must reconcile — derived from the spec's
+#: expected image counts (FairVLMed: 7,000 + 1,000 + 2,000 = 10,000; D01).
+RECORD_TOTAL: int = sum(
+    FAIRVLMED.eval.expected_counts[k]
+    for k in ("train_images", "val_images", "test_images_full")
+)
 
 #: Words that must never appear in a P1 claim; a *warning*, never a pass criterion.
 _FORBIDDEN_CLAIM_WORDS: tuple[str, ...] = (

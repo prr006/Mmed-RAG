@@ -21,11 +21,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Sequence
 
-from m1 import config
+from m1.dataset.fairvlmed import FAIRVLMED
 from m1.data.npz import MAX_HEADER_BYTES, NpzError, parse_npy_header
 from m1.data.schema import M1Error
 
-#: Bytes per float32. The only precision S4 accepts (K16).
+#: Bytes per float32. The only precision S4 accepts (K16). The struct
+#: readers below are deliberately float32-only: float32 is the platform's
+#: supported payload dtype (``EmbeddingSpec.dtype``), not an arbitrary-dtype
+#: claim — other dtypes remain refused by header/shape validation.
 FP32_ITEMSIZE = 4
 
 #: Values the ``struct`` fallback will unpack without numpy (256 KiB of float32).
@@ -53,7 +56,7 @@ class ArtifactSpec:
     file_sha256: str | None = None
     array_sha256: str | None = None
     role: str = "image"
-    expected_dtype: str = config.EMBED_DTYPE
+    expected_dtype: str = FAIRVLMED.embedding.dtype
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,7 +245,7 @@ def check_finite_and_unit_norm(
     info: ArtifactInfo, *, tol: float | None = None
 ) -> ValueCheck:
     """Every value finite (A6) and every row within ``EMBED_TOL`` of unit norm (A7)."""
-    tolerance = config.EMBED_TOL if tol is None else float(tol)
+    tolerance = FAIRVLMED.embedding.tol if tol is None else float(tol)
     numpy = _numpy()
     if numpy is not None:  # pragma: no cover - numpy-free in this environment
         matrix = numpy.load(info.path)

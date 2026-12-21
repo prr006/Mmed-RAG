@@ -1,4 +1,4 @@
-"""P2 plan construction: 7,000 train images as corpus, 2,000 test images as queries.
+"""P2 plan construction: the train split as corpus, the full test split as queries.
 
 P2's confirmatory contract (D17, plan §6) lives or dies on *which rows* enter the
 plan, so the construction is a function of the records file alone and nothing
@@ -11,15 +11,20 @@ else — no labels, no embeddings, no rankings are in scope here:
 * validation rows are never selectable: they appear in neither side.
 
 Order is ascending row id so the plan digest is independent of records-file
-scanning order. ``strict=True`` additionally requires the production counts
-(7,000 / 2,000) from :mod:`m1.config` — the CLI uses that; tests may build
-smaller plans with ``strict=False``.
+scanning order. ``strict=True`` additionally requires the production image
+counts — the dataset spec's ``eval.expected_counts`` (FairVLMed: 7,000 / 2,000,
+re-exported as :mod:`m1.config.EXPECTED_COUNTS`) — which the CLI uses; tests may
+build smaller plans with ``strict=False`` or pass their own ``expected_counts``
+mapping (a toy spec's counts) without touching global configuration.
 """
 
 from __future__ import annotations
 
+from typing import Mapping
+
 from m1 import config
 from m1.data.schema import M1Error
+from m1.dataset.fairvlmed import FAIRVLMED
 from m1.embedding.alignment import Records
 from m1.retrieval.rank_run import RankingPlan, plan_fingerprint
 
@@ -34,6 +39,7 @@ def build_p2_plan(
     image_artifact_sha256: str,
     config_digest: str,
     strict: bool = True,
+    expected_counts: Mapping[str, int] | None = None,
     chunk_queries: int | None = None,
     k_store: int | None = None,
 ) -> RankingPlan:
@@ -51,8 +57,9 @@ def build_p2_plan(
             "records contain no test images — P2 queries are the official test split"
         )
     if strict:
-        want_corpus = config.EXPECTED_COUNTS["train_images"]
-        want_queries = config.EXPECTED_COUNTS["test_images_full"]
+        counts = config.EXPECTED_COUNTS if expected_counts is None else expected_counts
+        want_corpus = counts["train_images"]
+        want_queries = counts["test_images_full"]
         if len(corpus_ids) != want_corpus or len(query_ids) != want_queries:
             raise P2PlanError(
                 f"records give {len(corpus_ids)} train / {len(query_ids)} test rows; "
@@ -75,7 +82,7 @@ def build_p2_plan(
         config_digest=config_digest,
         k_store=K_STORE if k_store is None else k_store,
         chunk_queries=config.CHUNK_ROWS if chunk_queries is None else chunk_queries,
-        metric="cosine",
+        metric=FAIRVLMED.retrieval.metric,
         tie_break="score_desc,id_asc",
     )
 
