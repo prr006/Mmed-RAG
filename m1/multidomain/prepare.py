@@ -11,6 +11,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from m1.multidomain import splits as split_rules
 from m1.multidomain.adapters import Adapter, Row
+from m1.multidomain.duplicates import (
+    FingerprintStore, StoredFingerprints, find_duplicates, pack, unpack,
+)
 from m1.multidomain.images import (
     SAME_PICTURE, ImageError, image_checksum, load_image, near_duplicates, outline,
 )
@@ -80,8 +83,14 @@ def select_rows(rows: Sequence[Row], limit: int, seed: int, max_per_group: int |
 def prepare(
     adapter: Adapter, root: Path, out: Path, *, limit: int = DEFAULT_LIMIT,
     seed: int = DEFAULT_SEED, say: Callable[[str], None] = print,
+    store: FingerprintStore | None = None, exhaustive: bool = False,
 ) -> dict[str, Any]:
-    """Write records, split manifest and report. Bad images are listed, not hidden."""
+    """Write records, split manifest and report. Bad images are listed, not hidden.
+
+    ``store`` keeps image fingerprints for the next run and for other datasets.
+    ``exhaustive`` looks for near-duplicates with the slow reference instead; the result is
+    the same.
+    """
     root, out = Path(root), Path(out)
     rows = list(adapter.rows(root))
     if not rows:
@@ -89,16 +98,19 @@ def prepare(
     picked = select_rows(rows, limit, seed, adapter.max_per_group)
     say(f"{adapter.dataset}: {len(rows):,} usable rows, checking {len(picked):,} images")
 
-    records, outlines, rejected = [], {}, {}
+    records, rejected = [], {}
+    prints: dict[str, Any] = {}          # record -> fingerprint, or its key in the store
     for row in picked:
         name = f"{adapter.dataset}/{row['source_id']}"
         try:
-            pattern = outline(load_image(root, row["image_path"]))
+            checksum = image_checksum(root, row["image_path"])
+            pattern = store.of(root, row["image_path"], checksum) if store \
+                else pack(outline(load_image(root, row["image_path"])))
             record = UnifiedRecord(**{
                 "diagnosis": None, "patient_id": None, "study_id": None, "article_id": None,
                 **row, "record_id": name, "dataset": adapter.dataset, "domain": adapter.domain,
                 "split": row.get("split") or "train", "labels": tuple(row["labels"]),
-                "image_checksum": image_checksum(root, row["image_path"]),
+                "image_checksum": checksum,
             })
         except ImageError as exc:
             rejected[name] = str(exc)
@@ -107,11 +119,11 @@ def prepare(
             rejected[name] = "; ".join(problems)
             continue
         records.append(record)
-        outlines[name] = pattern
+        prints[name] = pattern
     if not records:
         raise MultiDomainError(f"{adapter.dataset}: every selected image was rejected")
 
-    linked = near_duplicates(outlines)
+    linked, search = _linked(prints, store, exhaustive, say)
     groups = split_rules.group_records(records, linked)
     set_aside: dict[str, str] = {}
     if adapter.splits == "grouped":
@@ -147,11 +159,28 @@ def prepare(
         "diagnoses": dict(Counter(r.diagnosis for r in records if r.diagnosis)),
         "licenses": dict(Counter(r.license for r in records)),
         "near_duplicate_pairs": len(linked), "near_duplicate_from": SAME_PICTURE,
+        "near_duplicate_search": search,
+        "largest_group": max(Counter(groups.values()).values()),
         "held_out_texts_repeated_in_train": split_rules.repeated_texts(records),
         "records_sha256": file_sha256(out / RECORDS), "split_manifest_sha256": manifest["sha256"],
     }
     write_json(out / REPORT, report)
     return report
+
+
+def _linked(prints: Mapping[str, Any], store: FingerprintStore | None, exhaustive: bool,
+            say: Callable[[str], None]) -> tuple[list[tuple[str, str, float]], dict[str, Any]]:
+    """Near-duplicate pairs among the pictures, and how they were looked for."""
+    import numpy
+
+    names = sorted(prints)
+    values = [prints[n] for n in names]
+    rows = StoredFingerprints(store, values) if store else numpy.stack(values)
+    if not exhaustive:
+        return find_duplicates(names, rows, say=say)
+    pairs = near_duplicates({n: unpack(rows[i:i + 1])[0] for i, n in enumerate(names)})
+    return pairs, {"method": "every pair", "images": len(names),
+                   "pairs": len(names) * (len(names) - 1) // 2, "found": len(pairs)}
 
 
 def load_prepared(out: Path) -> tuple[list[UnifiedRecord], dict[str, Any], dict[str, Any]]:
@@ -183,4 +212,6 @@ def describe(report: Mapping[str, Any]) -> str:
     counts = report["splits"]
     return (f"{report['dataset']}: {report['records']} records "
             f"({counts['train']} train, {counts['val']} val, {counts['test']} test), "
-            f"{len(report['rejected'])} rejected, {report['set_aside']} set aside")
+            f"{len(report['rejected'])} rejected, {report['set_aside']} set aside, "
+            f"{report['near_duplicate_pairs']} near-duplicate pairs, "
+            f"largest group {report['largest_group']}")

@@ -109,6 +109,7 @@ image, question
 |---|---|
 | `schema`, `adapters`, `acquire` | one record format, one reader per dataset, downloads with checksums |
 | `splits`, `images`, `prepare` | groups, splits, near-duplicate check, leakage check |
+| `duplicates` | fast near-duplicate search within and between datasets, see [DUPLICATE_DETECTION.md](DUPLICATE_DETECTION.md) |
 | `encoders`, `embed`, `index` | one encoder interface, resumable vectors, per-domain and unified FAISS |
 | `identify`, `retrieve` | domain detection, search in four directions, context selection |
 | `generate`, `evaluate`, `preference` | Qwen3-VL, metrics, preference pairs |
@@ -120,7 +121,8 @@ are. A missing patient or article number stays empty. HAM10000 has labels only: 
 **Splits.** Made before embedding, 70/15/15, by patient, study, article and near-identical image.
 IU-Xray keeps its published splits. FairVLMed keeps its test split, its validation split stays
 unused (decision D03), and `val` is cut from its training split. Indexes hold training records
-only; building one fails on any leak. A query never finds itself, its group or its own text.
+only; building one fails on any leak. An index over several datasets also leaves out training
+pictures that another dataset holds back. A query never finds itself, its group or its own text.
 
 **Context.** Up to 9 records; the list ends where the score drops (the paper's rule), and at a
 minimum score per direction measured on validation records. If nothing is left, the evidence is
@@ -209,13 +211,15 @@ and manifest checksums.
 - Of the 590 IU-Xray test reports, 274 also occur word for word in training or validation. An own
   text is skipped in search, but such reports make text measures easier.
 - IU-Xray's patient number is inferred from the report number; FairVLMed and HAM10000 have none.
-- The near-duplicate threshold (0.4) was set on the stand-in data, where different images reach 0.39.
+- The near-duplicate threshold (0.4) was set on small samples. On other retina photos it ties many
+  different patients, which can set aside many records. Check FairVLMed before preparing all of it:
+  [DUPLICATE_DETECTION.md](DUPLICATE_DETECTION.md#read-this-before-preparing-fairvlmed).
 - PMC-OA figures are chosen by words in the caption, so some will not be histology.
 - The minimum scores are strict for some directions; `index` saves them in `retrievers\<encoder>\min_scores.json`.
 
 ## Tests
 
-`python tools/m1_verify.py` runs all 791 tests. Of these, 42 (`m1/tests/test_multidomain.py`)
-cover this pipeline. Tests that need NumPy, Pillow, FAISS or FastAPI print `NOT RUN` when a
+`python tools/m1_verify.py` runs all 802 tests. Of these, 53 (`m1/tests/test_multidomain.py`
+and `test_duplicates.py`) cover this pipeline. Tests that need NumPy, Pillow, FAISS or FastAPI print `NOT RUN` when a
 package is missing. The encoder in them reads colours and the language model is a fake server, so
 passing tests say nothing about answer quality.

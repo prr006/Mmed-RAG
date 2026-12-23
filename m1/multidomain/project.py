@@ -3,6 +3,8 @@
     <home>/raw/<source>              downloads, untouched after they are checked
     <home>/models/<encoder>          encoder weights
     <home>/prepared/<dataset>        records, split manifest, report
+    <home>/fingerprints              image fingerprints of all datasets, only to save time
+    <home>/duplicates                pictures that occur in more than one dataset
     <home>/embeddings/<encoder>/<dataset>
     <home>/indexes/<encoder>/<domain or all>
     <home>/retrievers/<encoder>      domain head, lowest useful scores
@@ -30,15 +32,16 @@ from m1.inference.telemetry import gpu, process_peak_mib, ram_mib
 from m1.multidomain import evaluate, identify, preference, retrieve
 from m1.multidomain.acquire import SOURCES, in_turn
 from m1.multidomain.adapters import ADAPTERS, build as build_adapter
+from m1.multidomain.duplicates import METHOD, FingerprintStore, across_datasets, compare_methods
 from m1.multidomain.embed import embed, load_embeddings
 from m1.multidomain.encoders import (
     LOADERS, SharedEncoder, load_encoder, require_same_encoder, sha256_cached,
 )
 from m1.multidomain.generate import NO_RAG, RAG, Backend, QwenServer, generate, shown_records
-from m1.multidomain.images import diffusion_noise, load_image
+from m1.multidomain.images import SAME_PICTURE, diffusion_noise, load_image
 from m1.multidomain.index import META as INDEX_META
 from m1.multidomain.index import UNIFIED, DomainIndex, Part, build as build_index
-from m1.multidomain.prepare import DEFAULT_SEED, load_prepared, prepare, utc_now
+from m1.multidomain.prepare import DEFAULT_SEED, load_prepared, prepare, select_rows, utc_now
 from m1.multidomain.schema import (
     DOMAINS, MultiDomainError, UnifiedRecord, embedding_text, read_json, write_json, write_jsonl,
 )
@@ -135,12 +138,65 @@ class Project:
         raise MultiDomainError("no free run folder")
 
     # ------------------------------------------------------------------ stages
-    def prepare(self, dataset: str, *, limit: int, seed: int) -> dict[str, Any]:
+    def fingerprints(self) -> FingerprintStore:
+        return FingerprintStore(self.home / "fingerprints" / "outlines.sqlite")
+
+    def _adapter(self, dataset: str) -> Any:
         if dataset not in self.config.datasets:
             raise ConfigProblem(f"{dataset!r} is not in the configuration")
         options = {k: v for k, v in self.config.datasets[dataset].items() if k != "root"}
-        return prepare(build_adapter(dataset, options), self.root(dataset),
-                       self.prepared_dir(dataset), limit=limit, seed=seed, say=self.say)
+        return build_adapter(dataset, options)
+
+    def prepare(self, dataset: str, *, limit: int, seed: int,
+                exhaustive: bool = False) -> dict[str, Any]:
+        adapter = self._adapter(dataset)
+        with self.fingerprints() as store:
+            return prepare(adapter, self.root(dataset), self.prepared_dir(dataset), limit=limit,
+                           seed=seed, say=self.say, store=store, exhaustive=exhaustive)
+
+    def duplicates(self) -> dict[str, Any]:
+        """The same picture in two prepared datasets. Reads them and changes none of them.
+
+        A report about exactly these records is used again.
+        """
+        path = self.home / "duplicates" / "across_datasets.json"
+        parts, sources = {}, {}
+        for name in self.datasets():
+            if (self.prepared_dir(name) / "prepare_report.json").is_file():
+                records, manifest, report = load_prepared(self.prepared_dir(name))
+                parts[name] = (self.root(name), records, manifest)
+                sources[name] = {"records_sha256": report["records_sha256"],
+                                 "split_manifest_sha256": manifest["sha256"]}
+        if len(parts) < 2:
+            raise MultiDomainError("fewer than two datasets are prepared; there is nothing to "
+                                   "compare between datasets")
+        same = {"schema": "mmed.duplicates/1", "sources": sources, "method": METHOD,
+                "same_from": SAME_PICTURE}
+        if path.is_file():
+            old = read_json(path)
+            if all(old.get(k) == v for k, v in same.items()):
+                return old
+        self.say("looking for the same picture in different datasets")
+        with self.fingerprints() as store:
+            found = across_datasets(parts, store, say=self.say)
+        report = {**same, **found, "created": utc_now()}
+        write_json(path, report)
+        return report
+
+    def benchmark_duplicates(self, dataset: str, sizes: Sequence[int], *, seed: int,
+                             reference_up_to: int) -> dict[str, Any]:
+        """Fast search against the reference on a dataset's own images; prepares nothing."""
+        adapter, root = self._adapter(dataset), self.root(dataset)
+        rows = select_rows(list(adapter.rows(root)), max(sizes), seed, None)
+        with self.fingerprints() as store:
+            result = compare_methods(rows, root, store, sizes, reference_up_to=reference_up_to,
+                                     say=self.say)
+        folder = self.run_dir("duplicates")
+        result = {"schema": "mmed.duplicate_benchmark/1", "dataset": dataset, "seed": seed,
+                  "same_from": SAME_PICTURE, **result, "environment": self.environment(),
+                  "created": utc_now()}
+        write_json(folder / "summary.json", result)
+        return {**result, "folder": str(folder)}
 
     def load_encoder(self, **options: Any) -> SharedEncoder:
         setup = dict(self.config.encoders.get(self.encoder_name, {}))
@@ -177,10 +233,15 @@ class Project:
             raise ConfigProblem("no dataset is configured")
         self._indexes.clear()
         parts = {d: [self.part(n) for n in names] for d, names in self.config.domains.items()}
-        made = {d: build_index(d, p, self.index_dir(d)) for d, p in parts.items()}
+        across = self.duplicates() if len(self.datasets()) > 1 else None
+        tied = across["set_aside"] if across else {}
+        if tied:
+            self.say(f"{len(tied)} record(s) share a picture with a held-out record of another "
+                     "dataset; an index over several datasets leaves them out")
+        made = {d: build_index(d, p, self.index_dir(d), across=across) for d, p in parts.items()}
         if unified:
             made[UNIFIED] = build_index(UNIFIED, [x for p in parts.values() for x in p],
-                                        self.index_dir(UNIFIED))
+                                        self.index_dir(UNIFIED), across=across)
         result: dict[str, Any] = {"indexes": made}
         if len(parts) < 2:
             self.say("only one domain is configured, so there is nothing to tell apart")
@@ -188,7 +249,8 @@ class Project:
 
         def rows(split: str, domain: str, side: str) -> Any:
             return numpy.concatenate([
-                numpy.asarray(getattr(p, side)[[r.split == split for r in p.records]])
+                numpy.asarray(getattr(p, side)[[r.split == split and r.record_id not in tied
+                                                for r in p.records]])
                 for p in parts[domain]])
 
         def labelled(split: str) -> tuple[Any, list[str]]:

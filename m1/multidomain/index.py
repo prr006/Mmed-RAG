@@ -62,14 +62,23 @@ def _read(faiss: Any, path: Path) -> Any:
     return faiss.deserialize_index(numpy.frombuffer(path.read_bytes(), numpy.uint8))
 
 
-def build(name: str, parts: Sequence[Part], out: Path) -> dict[str, Any]:
-    """Write the two indexes, their row list and their metadata."""
+def build(name: str, parts: Sequence[Part], out: Path, *,
+          across: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Write the two indexes, their row list and their metadata.
+
+    ``across`` is the report of the check between datasets. An index over several datasets
+    leaves out the training records it sets aside, because one of the other datasets holds
+    the same picture back for validation or testing.
+    """
     import numpy
 
     faiss, out = _faiss(), Path(out)
     if not parts:
         raise IndexProblem(f"nothing to index for {name}")
     encoder = parts[0].embeddings["encoder"]
+    several = len({part.records[0].dataset for part in parts}) > 1
+    tied = across["set_aside"] if several and across else {}
+    left_out: list[str] = []
     images, texts, rows = [], [], []
     for part in parts:
         require_same_encoder(part.embeddings["encoder"], encoder)
@@ -77,7 +86,9 @@ def build(name: str, parts: Sequence[Part], out: Path) -> dict[str, Any]:
             raise IndexProblem("the vectors were made with another split")
         if found := leakage(part.records, part.split_manifest):
             raise LeakageError("; ".join(found[:5]))
-        chosen = [i for i, r in enumerate(part.records) if r.split == "train"]
+        train = [i for i, r in enumerate(part.records) if r.split == "train"]
+        chosen = [i for i in train if part.records[i].record_id not in tied]
+        left_out += [n for i in train if (n := part.records[i].record_id) in tied]
         images.append(numpy.asarray(part.images[chosen]))
         texts.append(numpy.asarray(part.texts[chosen]))
         groups = part.split_manifest["assignments"]
@@ -106,6 +117,9 @@ def build(name: str, parts: Sequence[Part], out: Path) -> dict[str, Any]:
                      "split_manifest_sha256": p.split_manifest["sha256"],
                      "images_sha256": p.embeddings["images_sha256"],
                      "texts_sha256": p.embeddings["texts_sha256"]} for p in parts],
+        "across_datasets": None if not several else {
+            "checked": across is not None, "left_out": left_out,
+            "pairs": len(across["pairs"]) if across else None},
         "files": {f: file_sha256(out / f) for f in ("images.faiss", "texts.faiss", ROWS)},
         "faiss": faiss.__version__, "created": utc_now(),
     }

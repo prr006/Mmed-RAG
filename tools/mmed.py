@@ -4,6 +4,8 @@
     python tools/mmed.py acquire SOURCE                download one source, or continue it
     python tools/mmed.py check-model SOURCE FOLDER     check files you already have
     python tools/mmed.py prepare [DATASET ...]         records, splits, leakage checks
+    python tools/mmed.py duplicates                    the same picture in two datasets
+    python tools/mmed.py benchmark-duplicates DATASET  fast duplicate search against the reference
     python tools/mmed.py benchmark                     measure one encoder (--encoder)
     python tools/mmed.py compare                       choose between the measured encoders
     python tools/mmed.py embed                         vectors for all datasets
@@ -73,7 +75,16 @@ def parser() -> argparse.ArgumentParser:
     sub = add("prepare")
     sub.add_argument("dataset", nargs="*")
     amount(sub)
+    sub.add_argument("--exhaustive", action="store_true",
+                     help="compare every pair of images with the slow reference method")
     add("recheck").add_argument("dataset", nargs="*")
+    add("duplicates")
+    sub = add("benchmark-duplicates")
+    sub.add_argument("dataset")
+    sub.add_argument("--sizes", type=int, nargs="+", default=[100, 200, 400])
+    sub.add_argument("--reference-up-to", type=int, default=400,
+                     help="largest sample that the slow reference method also searches")
+    sub.add_argument("--seed", type=int, default=DEFAULT_SEED)
     add("benchmark", model=True).add_argument("--batch-size", type=int, default=8)
     add("compare")
     sub = add("embed", model=True)
@@ -148,12 +159,25 @@ def run(args: argparse.Namespace) -> int:
                              limit=args.limit, seed=args.seed))
     elif args.command == "prepare":
         for name in args.dataset or project.datasets():
-            print(describe(project.prepare(name, limit=args.limit, seed=args.seed)))
+            print(describe(project.prepare(name, limit=args.limit, seed=args.seed,
+                                           exhaustive=args.exhaustive)))
     elif args.command == "recheck":
         problems = [p for name in args.dataset or project.datasets()
                     for p in recheck(project.prepared_dir(name), project.root(name))]
         print("\n".join(problems) or "all images are present, unchanged and readable")
         return int(bool(problems))
+    elif args.command == "duplicates":
+        found = project.duplicates()
+        for one, other, score in found["pairs"]:
+            print(f"{score:.3f}  {one}  {other}")
+        print(f"{len(found['pairs'])} pairs between {len(found['sources'])} datasets; "
+              f"{len(found['set_aside'])} records are tied to a held-out record of another one")
+    elif args.command == "benchmark-duplicates":
+        result = project.benchmark_duplicates(args.dataset, args.sizes, seed=args.seed,
+                                              reference_up_to=args.reference_up_to)
+        print(f"saved in {result['folder']}")
+        return int(any(s["reference"] and not s["reference"]["identical_result"]
+                       for s in result["sizes"]))
     elif args.command == "benchmark":
         try:
             result = project.benchmark(batch_size=args.batch_size, **placement)
