@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Answer a clinical question about a held-out image, entirely on this machine.
 
-    python tools/run_workflow.py check       find and test every input, show what is retrieved
+    python tools/run_workflow.py check       leaks, encoder, report vectors, search: no model
     python tools/run_workflow.py download    MedGemma 2 E4B (6.2 GB) and llama.cpp (31 MB)
     python tools/run_workflow.py run         two published test questions
     python tools/run_workflow.py run --image FILE --question "..."
@@ -12,34 +12,47 @@ IU-Xray is the radiology path: ``tools/iu_ingest.py`` prepares its images, the `
 command its vectors. Nobody has run it on real images yet.
 
 Use the Python that has torch, i.e. ``.venv-s3`` on the project PC. Nothing is installed
-into it. Records go to ``runs/workflow/`` (not in Git).
-Exit codes: 0 done, 1 a case failed, 2 something is missing or does not fit.
+into it. ``check`` and ``run`` leave a record in ``runs/workflow/`` beside this code (not in
+Git), never in the project given with ``--project``.
+Exit codes: 0 done, 1 a case failed, 2 something is missing or does not fit. A ``check``
+that passes returns 0 without the model: it needs none.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
+import contextlib
+import csv
 import dataclasses
+import difflib
+import faulthandler
 import functools
 import hashlib
 import http.client
 import importlib.util
+import io
+import itertools
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
+import traceback
 import urllib.request
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+RECORDS = ROOT / "runs" / "workflow"
 
 from app.explorer import ExplorerError, ExplorerService  # noqa: E402
 from app.npz_image import ImageReadError  # noqa: E402
@@ -47,7 +60,7 @@ from app.png_image import PngReadError, read_png_rgb  # noqa: E402
 from app.settings import SettingsError, load_settings  # noqa: E402
 from m1 import config  # noqa: E402
 from m1.data.schema import M1Error  # noqa: E402
-from m1.dataset import REGISTRY, build_adapter  # noqa: E402
+from m1.dataset import REGISTRY, build_adapter, describe_binding  # noqa: E402
 from m1.embedding import rn50  # noqa: E402
 from m1.embedding.alignment import build_alignment, parse_records  # noqa: E402
 from m1.embedding.artifacts import ArtifactSpec, inspect, sha256_file  # noqa: E402
@@ -57,19 +70,23 @@ from m1.inference.answer_case import (  # noqa: E402
     DISCLAIMER,
     Case,
     ReportIndex,
+    SearchInput,
     WorkflowError,
+    exact_backend,
     plain,
     retrieve,
     run_cases,
 )
-from m1.inference.telemetry import NO_WINDOW, gpu, ram_mib  # noqa: E402
+from m1.inference.telemetry import NO_WINDOW, gpu, process_peak_mib, ram_mib  # noqa: E402
 from m1.retrieval.context_selection import DEFAULT_GAMMA  # noqa: E402
+from m1.retrieval.numpy_backend import search_auto  # noqa: E402
 from tools import iu_embed  # noqa: E402
 from tools.s4_extract_text import read_train_texts  # noqa: E402
 from tools.s4_prepare_p1 import (  # noqa: E402
     APPROVED_IMAGE_PAYLOAD_SHA256,
     APPROVED_RECORDS_SHA256,
     TEXT_MANIFEST_SCHEMA,
+    PrepareError,
     read_annotation_rows,
     read_manifest,
     read_records_json,
@@ -130,6 +147,7 @@ class Inputs:
         self.project = args.project.resolve()
         self.models = args.models
         self.missing: list[str] = []
+        self.found: dict[str, str] = {}
         #: Manifests that may say where the RN50 file was.
         self.noted_in: list[Path] = []
         if self.spec.dataset_id == "fairvlmed":
@@ -210,6 +228,7 @@ class Inputs:
         for place in places:
             if place.exists():
                 print(f"found    {what:<20} {place}")
+                self.found[what] = str(place)
                 return place
         print(f"MISSING  {what:<20} looked for {'; '.join(str(p) for p in places)}")
         self.missing.append(what)
@@ -220,7 +239,134 @@ class Inputs:
             raise WorkflowError("missing: " + ", ".join(names))
 
 
+# --------------------------------------------------- overlap with the training data
+#: How two texts can overlap, the strongest first.
+IDENTICAL, INSIDE, NEAR = "identical text", "one text inside the other", "near-identical text"
+#: A near-identical text repeats at least this share of the shorter one's words, in order.
+NEAR_SHARE = 0.8
+#: Shorter texts count only if they are identical: a few words agree by chance.
+MIN_WORDS = 8
+
+#: From this likeness on, two pictures count as the same one. Tried on other retina pictures
+#: (DRIVE, HEI-MED, FIRE, laser scans of one patient): 23,572 pairs of different eyes had 0.28
+#: at most. Copies saved as JPEG, brighter, noisier, moved by 3 % or turned by 2 degrees had
+#: at least 0.49, and the 28 second photos of the same eye at least 0.63.
+SAME_PICTURE = 0.4
+
+#: What happens with a training record that overlaps with a test patient.
+EXCLUDED, REPORTED, UNUSABLE = "excluded", "reported only", "question not usable"
+
+
+def words(text: str | None) -> list[str]:
+    """The words of a text, without capitals, punctuation and spacing."""
+    return re.findall(r"\w+", (text or "").lower())
+
+
+def text_overlap(own: Sequence[str], other: Sequence[str]) -> tuple[str, float] | None:
+    """The kind of overlap and the share of the shorter text's words found in the longer
+    one in the same order, or ``None`` if that is not enough to report."""
+    if not own or not other:
+        return None
+    if own == other:
+        return IDENTICAL, 1.0
+    short, long = sorted((own, other), key=len)
+    common = collections.Counter(short) & collections.Counter(long)
+    if len(short) < MIN_WORDS or sum(common.values()) < NEAR_SHARE * len(short):
+        return None  # the second test only saves time: in order, fewer words agree, not more
+    blocks = difflib.SequenceMatcher(None, long, short, autojunk=False).get_matching_blocks()
+    if max(block.size for block in blocks) == len(short):
+        return INSIDE, 1.0
+    share = sum(block.size for block in blocks) / len(short)
+    return (NEAR, share) if share >= NEAR_SHARE else None
+
+
+def outline(picture: Any) -> Any:
+    """A picture's pattern (vessels, optic disc) without its brightness and contrast: the
+    phases of its waves with 3 to 32 periods, scaled so that an equal outline gives 1."""
+    import numpy
+    from PIL import Image
+
+    width, height = 128, 166  # a quarter of FairVLMed's 512 x 664
+    small = numpy.asarray(picture.convert("L").resize((width, height), Image.BOX), float)
+    window = numpy.outer(numpy.hanning(height), numpy.hanning(width))
+    waves = numpy.fft.rfft2((small - small.mean()) * window)
+    periods = numpy.hypot(numpy.fft.fftfreq(height, 1 / height)[:, None],
+                          numpy.arange(waves.shape[1]))
+    waves[(periods <= 3) | (periods > 32)] = 0
+    phases = waves / numpy.maximum(abs(waves), 1e-9)
+    return phases / (numpy.sqrt(numpy.fft.irfft2(abs(phases) ** 2, small.shape)[0, 0]) or 1)
+
+
+def likeness(one: Any, other: Any) -> float:
+    """1 for the same outline, also if it was moved; about 0.1 for different eyes."""
+    import numpy
+
+    return float(numpy.fft.irfft2(one * other.conj()).max())
+
+
+def altered(picture: Any) -> Any:
+    """A copy as it could turn up under another name: cut, brighter and saved as JPEG."""
+    from PIL import Image
+
+    width, height = picture.size
+    copy, file = picture.convert("L").crop((width // 50, height // 50, width, height)), io.BytesIO()
+    copy.point(lambda value: min(255, int(1.2 * value))).save(file, "JPEG", quality=50)
+    return Image.open(file)
+
+
+def compare_pictures(
+    own: Sequence[Any], others: Iterable[tuple[str, Any]]
+) -> list[dict[str, Any]]:
+    """Each picture against all the others by content, whatever their names are."""
+    mine = [(picture.size, picture.tobytes(), outline(picture)) for picture in own]
+    found: list[dict[str, Any]] = [
+        {"compared_with": 0, "identical": [], "same_from": SAME_PICTURE,
+         "altered_copy_of_itself": likeness(shape, outline(altered(picture)))}
+        for picture, (_, _, shape) in zip(own, mine)]
+    alike: list[dict[str, float]] = [{} for _ in own]
+    for name, other in others:
+        size, pixels, shape = other.size, other.tobytes(), outline(other)
+        for (own_size, own_pixels, own_shape), seen, values in zip(mine, found, alike):
+            seen["compared_with"] += 1
+            if (size, pixels) == (own_size, own_pixels):
+                seen["identical"].append(name)
+            values[name] = likeness(own_shape, shape)
+    for seen, values in zip(found, alike):
+        closest = sorted(values, key=values.__getitem__, reverse=True)
+        seen["near_identical"] = [name for name in closest if values[name] >= SAME_PICTURE
+                                  and name not in seen["identical"]]
+        seen["most_alike"] = {name: values[name] for name in closest[:5]}
+    return found
+
+
 # ------------------------------------------------------------------- the data
+def read_table(path: Path, needed: Iterable[str]) -> dict[str, dict[str, str]]:
+    """The dataset's table by file name. Without a needed column, overlaps would stay unseen."""
+    with open(path, encoding="utf-8-sig", newline="") as handle:
+        rows = csv.DictReader(handle)
+        if absent := sorted(set(needed) - set(rows.fieldnames or ())):
+            raise WorkflowError(f"{path} has no column {', '.join(absent)}, so the texts of test "
+                                "and training patients cannot be compared")
+        return {row["filename"].strip(): row for row in rows}
+
+
+def report_vectors_sha256(path: Path) -> tuple[str, str | None]:
+    """The digest these vectors must have, and a note if no manifest declares one.
+
+    The extractor writes ``manifest.json`` next to its vectors. In the planned place
+    (``docs/S4_RETRIEVAL_PLAN.md`` section 7) that name belongs to the image vectors, and a
+    copied file can come without any. The vectors are then judged by their content: ``check``
+    encodes report texts again, and every search does so for each report it returns.
+    """
+    try:
+        made = read_manifest(path.with_name("manifest.json"), "text",
+                             expected_schema=TEXT_MANIFEST_SCHEMA)
+    except PrepareError as exc:
+        return sha256_file(path), ("the report vectors have no manifest of the text extractor, so "
+                                   f"only their content can show that they fit: {exc}")
+    return str(made.payload_sha256), None
+
+
 class FairVLMed:
     """The ophthalmology slice, from the files that the P1 and P2 experiments use."""
 
@@ -228,6 +374,37 @@ class FairVLMed:
              "Not the proposed radiology system.")
     image_kind = "grayscale scanning laser ophthalmoscopy (SLO) fundus image"
     own_image_kind = "fundus image"
+    #: The two texts of a patient in the table: the original and the summary searched here.
+    text_columns = {"note": "clinical note", "gpt4_summary": "report"}
+    #: What a standard sentence in them says about the patient, besides the diagnosis.
+    fact_columns = ("age", "gender", "race", "ethnicity")
+    leak_rule = (
+        "Both texts of the test patient are compared with both texts of every training record. "
+        f"A training record is {EXCLUDED} from the question's search if a text is identical, if "
+        "one text lies inside the other, or if it is near-identical (at least "
+        f"{NEAR_SHARE:.0%} of the shorter text's words in the same order) and the two patients "
+        "have the same age in years, sex, race and ethnicity. Another near-identical text is "
+        f"{REPORTED}: it is taken for a standard sentence about somebody else. A picture that is, "
+        "or looks like, a training picture makes the check fail.")
+    leak_limits = (
+        "Leaving records out removes the overlaps found here. It does not prove that nothing "
+        "else leaks.",
+        "Texts are compared by their words. A text about the same patient in other words is not "
+        f"noticed, nor is a similar text of fewer than {MIN_WORDS} words.",
+        "The table has no patient number. Whether one person has two records cannot be checked; "
+        "the dataset's paper says that every record is another person.",
+        f"The likeness of {SAME_PICTURE} that counts as the same picture was chosen with other "
+        "retina pictures, not with FairVLMed's. In those tests, copies that were mirrored, turned "
+        "by 5 degrees or zoomed by 10 % were mostly missed, and only 35 % of an eye's scans from "
+        "another visit were found.",
+        "The reports that stay in the search are, as far as the table shows, about other patients. "
+        "They often name that patient's diagnosis, also the near-identical ones. The method works "
+        "that way.",
+        "The test patient's own note and report, which state the diagnosis, decide which records "
+        "are left out. The other reports keep their scores and their order. A fair evaluation has "
+        "to use the same rule for every test question.",
+        "Whether MedGemma saw these public questions or pictures when it was trained is unknown.",
+    )
 
     def __init__(self, inputs: Inputs) -> None:
         import numpy
@@ -244,12 +421,14 @@ class FairVLMed:
         self.records = {name: self.explorer.record(row)
                         for row, name in enumerate(entries.filenames())}
 
+        self.table = read_table(inputs.annotations, (*self.text_columns, *self.fact_columns))
+
         # The same reader that ordered the rows when the report vectors were made.
         reports = read_train_texts(inputs.annotations, limit=None)
-        made = read_manifest(inputs.report_vectors.with_name("manifest.json"), "text",
-                             expected_schema=TEXT_MANIFEST_SCHEMA)
+        digest, note = report_vectors_sha256(inputs.report_vectors)
+        self.notes = [note] if note else []
         vectors = inspect(ArtifactSpec(
-            inputs.report_vectors, (len(reports), declared.dim), made.payload_sha256, role="text"))
+            inputs.report_vectors, (len(reports), declared.dim), digest, role="text"))
         self.index = ReportIndex(
             spec=inputs.spec,
             report_ids=[name for name, _ in reports],
@@ -262,9 +441,13 @@ class FairVLMed:
                 "text_file": str(inputs.annotations),
                 "text_file_sha256": sha256_file(inputs.annotations),
                 "vectors_file": str(inputs.report_vectors),
+                "vectors_note": note,
             },
         )
-        self.summary = f"{entries.count:,} images, {len(reports):,} training reports"
+        sizes = collections.Counter(record.split for record in self.records.values())
+        self.summary = (f"{sizes['train']:,} training, {sizes['validation']:,} validation and "
+                        f"{sizes['test']:,} test records. Each is in one split only, and the "
+                        f"image list and the report table agree on it")
 
     def known(self, image: Path) -> str | None:
         """The image's name in the dataset, or ``None`` if it is not one of its images."""
@@ -274,21 +457,19 @@ class FairVLMed:
             raise WorkflowError(f"{image.name} is not in the FairVLMed image list")
         return None
 
-    def held_out_case(self, name: str, image: str, question: str, source: dict) -> Case:
+    def held_out_case(
+        self, name: str, image: str, question: str, source: dict, *, searched: bool = True
+    ) -> Case:
         """A test-split image with its question. Any other split is refused."""
         record = self.records.get(image)
         if record is None:
             raise WorkflowError(f"{image} is not in the FairVLMed image list")
         if record.split != "test":
             raise WorkflowError(f"{image} is a {record.split} image; only test images are held out")
-        from PIL import Image
-
-        adapter = self.explorer.adapter
-        width, height, pixels = adapter.image_provider().load(record.path).payload
-        label = adapter.read_label(record.path)
+        label = self.explorer.adapter.read_label(record.path)
         return Case(
             name=name,
-            image=Image.frombytes("L", (width, height), pixels),
+            image=self.picture(record),
             question=question,
             image_kind=self.image_kind,
             source={
@@ -297,15 +478,109 @@ class FairVLMed:
                 "dataset_label": None if label is None else dataclasses.asdict(label), **source,
             },
             stored_vector=[float(x) for x in self.image_vectors[record.row]],
+            leave_out={found["record"]: f"{found['overlap']}: {found['reason']}"
+                       for found in (self.text_overlaps(image) if searched else ())
+                       if found["decision"] == EXCLUDED},
         )
+
+    def picture(self, record: Any) -> Any:
+        from PIL import Image
+
+        width, height, pixels = (
+            self.explorer.adapter.image_provider().load(record.path).payload)
+        return Image.frombytes("L", (width, height), pixels)
+
+    @functools.cached_property
+    def training(self) -> list[str]:
+        """The names of all training records."""
+        return [name for name, record in self.records.items() if record.split == "train"]
+
+    def _facts(self, name: str) -> tuple[str, ...]:
+        age, *rest = ((self.table[name][key] or "").strip().lower() for key in self.fact_columns)
+        return (age.partition(".")[0], *rest)
+
+    def text_overlaps(self, name: str) -> list[dict[str, Any]]:
+        """The training records whose note or report repeats this patient's note or report,
+        the strongest overlap first, each with its decision by ``leak_rule``.
+
+        The reports are in here because the search could have returned them. A clinical note
+        is only compared: it does not belong in an output or a record.
+        """
+        own, facts, found = self.table[name], self._facts(name), []
+        mine = {what: words(own[column]) for column, what in self.text_columns.items()}
+        kinds = (IDENTICAL, INSIDE, NEAR)
+        for other in self.training:
+            row, hits = self.table[other], []
+            for column, theirs in self.text_columns.items():
+                text = words(row[column])
+                hits += [(kinds.index(hit[0]), -hit[1], what, theirs)
+                         for what, words_of_mine in mine.items()
+                         if (hit := text_overlap(words_of_mine, text)) is not None]
+            if not hits:
+                continue
+            number, share, what, theirs = min(hits)
+            kind, same_facts = kinds[number], self._facts(other) == facts
+            reason = f"its {theirs} against the test patient's {what}"
+            if kind == NEAR:
+                reason += (", same age in years, sex, race and ethnicity" if same_facts else
+                           ", but another age, sex, race or ethnicity")
+            found.append({
+                "record": other, "overlap": kind,
+                "decision": EXCLUDED if kind != NEAR or same_facts else REPORTED,
+                "reason": reason, "shared_words": round(-share, 3),
+                "differs_in": [key for key, value in row.items()
+                               if key not in ("filename", "use", *self.text_columns)
+                               and value != own.get(key)],
+                "report": row["gpt4_summary"],
+            })
+        return sorted(found, key=lambda x: (x["decision"], kinds.index(x["overlap"]),
+                                            -x["shared_words"], x["record"]))
+
+    def leakage(self, cases: Sequence[Case]) -> list[dict[str, Any]]:
+        """What each case shares with the training data: name, picture, note and report."""
+        print(f"         comparing {len(cases)} pictures with {len(self.training):,} training "
+              "pictures: this opens every file and can take minutes")
+        rows = {self.records[name].row: name for name in self.training}
+        closest = search_auto(
+            list(rows), [self.image_vectors[row] for row in rows],
+            [case.stored_vector for case in cases], min(5, len(rows)),
+            metric=self.inputs.spec.retrieval.metric, backend=exact_backend()).results
+        pictures = compare_pictures(
+            [case.image for case in cases],
+            ((name, self.picture(self.records[name])) for name in self.training))
+        found = []
+        for case, seen, near in zip(cases, pictures, closest):
+            name = Path(case.source["image_file"]).name
+            found.append({
+                "case": case.name, "record": name,
+                "among_the_searched_reports": name in self.index.report_ids,
+                "pictures": {**seen, "closest_by_stored_vector": {
+                    rows[r.item_id]: r.score for r in near}},
+                "texts": {
+                    "compared_with": {what: sum(bool(words(self.table[other][column]))
+                                                for other in self.training)
+                                      for column, what in self.text_columns.items()},
+                    "empty": [what for column, what in self.text_columns.items()
+                              if not words(self.table[name][column])],
+                    "training_patients_of_same_age_sex_race_ethnicity": sum(
+                        self._facts(other) == self._facts(name) for other in self.training)},
+                "affected_records": [
+                    *({"record": other, "overlap": what, "decision": UNUSABLE,
+                       "reason": "the test picture is not held out"}
+                      for what, key in (("identical picture", "identical"),
+                                        ("near-identical picture", "near_identical"))
+                      for other in seen[key]),
+                    *self.text_overlaps(name)],
+            })
+        return found
 
     def default_cases(self) -> list[Case]:
         return [self.published_case(question_id) for question_id in DEFAULT_QUESTIONS]
 
     def spot_checks(self) -> list[Case]:
-        """Every 500th test image, to compare the encoder with the stored vectors."""
+        """Every 40th test image, to compare the encoder with the stored vectors."""
         names = [name for name, record in self.records.items() if record.split == "test"]
-        return [self.held_out_case(name, name, "-", {}) for name in names[::500]]
+        return [self.held_out_case(name, name, "-", {}, searched=False) for name in names[::40]]
 
     def published_case(self, question_id: int) -> Case:
         """One of upstream's published test questions, with the image it belongs to."""
@@ -334,12 +609,21 @@ class IUXray:
     label = ("IU-Xray radiology path, not verified yet: "
              "which view each image shows is not confirmed.")
     image_kind = own_image_kind = "chest X-ray image"
+    notes: Sequence[str] = ()
+    leak_rule = ("A test picture whose file is also a training picture makes the check fail. "
+                 "Reports are not compared yet, so no report is left out of a search.")
+    leak_limits = (
+        "A clean result here does not prove that nothing leaks.",
+        "Pictures are compared as files, after ingestion. A changed copy is not noticed.",
+        "Reports are not compared. Many normal examinations have the same text.",
+        "Whether MedGemma saw these public questions or pictures when it was trained is unknown.",
+    )
 
     def __init__(self, inputs: Inputs, *, with_vectors: bool = True) -> None:
         self.inputs, spec = inputs, inputs.spec
         self.adapter = build_adapter(spec.dataset_id, file_decoder=read_png_rgb)
         self.images = self.adapter.image_provider(inputs.images)
-        # The loader refuses a patient who appears in two splits.
+        # The loader refuses an examination that appears in two splits.
         studies = self.adapter.load_canonical_records(inputs.annotations)
         self.train = [s for s in studies if s.split == spec.splits.train]
         self.study_of = {ref: s for s in studies for ref in s.texts["images"].split("\n") if ref}
@@ -348,7 +632,8 @@ class IUXray:
         test = [s for s in studies if s.split == spec.splits.test]
         self.usable = [s for s in test if self._problem(s.record_id) is None]
         self.summary = (f"{len(self.train):,} training reports, {len(self.usable):,} of "
-                        f"{len(test):,} test studies with usable images")
+                        f"{len(test):,} test studies with usable images; no examination is "
+                        f"in two splits, and the source has one per patient")
         if with_vectors:
             self._load_vectors()
 
@@ -442,8 +727,22 @@ class IUXray:
         ) for q in (yes, no)]
 
     def spot_checks(self) -> list[Case]:
-        """Every 60th usable test study, to compare the encoder with the stored vectors."""
-        return [self.held_out_case(s.record_id, s.image_ref, "-", {}) for s in self.usable[::60]]
+        """Every 12th usable test study, to compare the encoder with the stored vectors."""
+        return [self.held_out_case(s.record_id, s.image_ref, "-", {}) for s in self.usable[::12]]
+
+    def leakage(self, cases: Sequence[Case]) -> list[dict[str, Any]]:
+        """What the training data shares with each case. Pictures are compared as files."""
+        train = {ref: digest for study in self.train for ref, digest in
+                 self.ingested.get(study.record_id, {}).get("derived_sha256", {}).items()}
+        return [{
+            "case": case.name, "record": case.source["study"],
+            "among_the_searched_reports": case.source["study"] in self.index.report_ids,
+            "pictures": {"compared_with": len(train)},
+            "affected_records": [
+                {"record": ref, "overlap": "identical picture", "decision": UNUSABLE,
+                 "reason": "the test picture is not held out"}
+                for ref, digest in train.items() if digest == case.source["image_file_sha256"]],
+        } for case in cases]
 
 
 DATASETS: dict[str, type] = {"fairvlmed": FairVLMed, "iu-xray": IUXray}
@@ -476,68 +775,284 @@ def encoder_loader(inputs: Inputs) -> Callable[[], rn50.RN50Encoder]:
 
 
 # ---------------------------------------------------------------------- check
-def explain_mismatch(encoder: rn50.RN50Encoder, case: Case) -> None:
-    """The stored vectors were made some other way: show which transform is closest."""
+class Check:
+    """Prints each finding, measures each step, and leaves a record whatever happens."""
+
+    def __init__(self, path: Path, args: argparse.Namespace) -> None:
+        self.path, self.start = path, time.perf_counter()
+        self.record: dict[str, Any] = {
+            "schema": "m1.workflow.check/1", "status": "stopped", "error": None,
+            "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "arguments": {key: str(value) for key, value in vars(args).items()},
+            "environment": {"python": sys.version.split()[0], "os": platform.platform(),
+                            "code": _code_revision(None, repo_root=ROOT)},
+            "ram_mib": ram_mib(), "gpu": gpu(), "missing": [], "findings": [], "steps": [],
+        }
+
+    def say(self, state: str, text: str) -> None:
+        print(textwrap.fill(text, 100, initial_indent=f"{state:<9}", subsequent_indent=" " * 9,
+                            break_long_words=False, break_on_hyphens=False))
+        self.record["findings"].append({"state": state, "text": text})
+
+    def verdict(self, ok: bool, text: str) -> bool:
+        self.say("ok" if ok else "FAILED", text)
+        return ok
+
+    @contextlib.contextmanager
+    def step(self, name: str) -> Iterator[None]:
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.record["steps"].append({
+                "step": name, "seconds": round(time.perf_counter() - start, 3),
+                "peak_memory_mib_so_far": process_peak_mib()})
+
+    def close(self) -> None:
+        record = self.record
+        failed = sum(finding["state"] == "FAILED" for finding in record["findings"])
+        record["status"] = "stopped" if record["error"] else "failed" if failed else "passed"
+        whole = {"step": "whole check", "seconds": round(time.perf_counter() - self.start, 3),
+                 "peak_memory_mib_so_far": process_peak_mib()}
+        record["seconds"] = whole["seconds"]
+        record["peak_memory_mib"] = whole["peak_memory_mib_so_far"]
+        print(f"\n{'step':<30}{'seconds':>9}{'peak memory so far (MiB)':>27}")
+        for step in [*record["steps"], whole]:
+            print(f"{step['step']:<30}{step['seconds']:>9.1f}"
+                  f"{step['peak_memory_mib_so_far'] or 'not measured':>27}")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n",
+                                 encoding="utf-8")
+            print(f"\nRecord: {self.path}")
+        except OSError as exc:  # must not hide why the check stopped
+            print(f"\nThe record could not be saved: {exc}")
+        if failed:
+            print(f"FAILED: {failed} finding(s) marked above")
+        elif record["status"] == "passed":
+            print("PASSED, with the limits listed above. No answer was generated: that is the run "
+                  "command, which needs the model")
+            if record["missing"]:
+                print(f"Not there, and not needed for this: {', '.join(record['missing'])}")
+
+
+def other_transforms(encoder: rn50.RN50Encoder, case: Case) -> dict[str, float]:
+    """How well one image matches its stored vector when it is resized in other ways."""
     from open_clip.transform import image_transform
 
-    default = encoder._preprocess
+    default, tried = encoder._preprocess, {}
     for resize in ("shortest", "longest", "squash"):
         for method in ("bicubic", "bilinear"):
-            encoder._preprocess = image_transform(
-                224, is_train=False, resize_mode=resize, interpolation=method)
-            same = rn50.agreement(encoder.encode_image(case.image), case.stored_vector or ())
-            print(f"         resize {resize:<9} {method:<9} agreement {same:.6f}")
+            if (resize, method) != ("shortest", "bicubic"):  # RN50's own
+                encoder._preprocess = image_transform(
+                    224, is_train=False, resize_mode=resize, interpolation=method)
+                tried[f"resize {resize}, {method}"] = rn50.agreement(
+                    encoder.encode_image(case.image), case.stored_vector or ())
     encoder._preprocess = default
+    return tried
 
 
-def cmd_check(args: argparse.Namespace) -> int:
-    memory, card = ram_mib(), gpu()
-    print(f"Python {sys.version.split()[0]}   RAM free {memory['available']} of "
-          f"{memory['total']} MiB")
+def check_leaks(
+    check: Check, data: Any, questions: Sequence[Case]
+) -> list[dict[str, Any]]:
+    """Prints and records every overlap with its decision, and what this cannot show."""
+    found = data.leakage(questions)
+    check.record["leakage"] = {
+        "rule": data.leak_rule,
+        "questions": found,
+        "given_to_the_search": [field.name for field in dataclasses.fields(SearchInput)],
+        "not_given_to_the_search": ["question", "published answer", "diagnosis label", (
+            "the test patient's own note and report: they only decide what is left out")],
+        "limitations": list(data.leak_limits),
+    }
+    for leak in found:
+        name, searched = leak["case"], leak["among_the_searched_reports"]
+        check.verdict(not searched, f"{name}: {leak['record']} is a test record and "
+                                    f"{'ALSO' if searched else 'not'} among the "
+                                    f"{len(data.index.texts):,} searched reports")
+        check_pictures(check, leak)
+        if "texts" in leak:
+            check_texts(check, leak)
+    for limit in data.leak_limits:
+        check.say("limit", limit)
+    return found
+
+
+def check_pictures(check: Check, leak: dict[str, Any]) -> None:
+    seen = leak["pictures"]
+    same = [f"{x['record']} ({x['overlap']})" for x in leak["affected_records"]
+            if x["decision"] == UNUSABLE]
+    noticed, text = True, (
+        f"{leak['case']}: its picture was compared with {seen['compared_with']:,} training "
+        f"pictures, whatever their names. "
+        + (f"It is also a training picture: {', '.join(same)}" if same else "It is none of them"))
+    if "most_alike" in seen:
+        closest, value = next(iter(seen["most_alike"].items()))
+        limit, itself = seen["same_from"], seen["altered_copy_of_itself"]
+        noticed = itself >= limit
+        text += (f". Highest likeness {value:.2f} ({closest}); from {limit} on it counts as the "
+                 f"same picture. An altered copy of this one has {itself:.2f}, so it would "
+                 f"{'' if noticed else 'NOT '}be noticed")
+    check.verdict(noticed and not same, text)
+
+
+def check_texts(check: Check, leak: dict[str, Any]) -> None:
+    name, texts = leak["case"], leak["texts"]
+    for what in texts["empty"]:
+        check.verdict(False, f"{name}: the table has no {what} of this patient to compare")
+    left_out, others = ([x for x in leak["affected_records"] if x["decision"] == decision]
+                        for decision in (EXCLUDED, REPORTED))
+    sizes = [f"{n:,} training {what}s" for what, n in texts["compared_with"].items()]
+    check.say("note", f"{name}: its {' and '.join(texts['compared_with'])} were compared with "
+                      f"{' and '.join(sizes)}. Records {EXCLUDED} from its search: "
+                      f"{len(left_out)}. Records {REPORTED}: {len(others)}")
+    for x in left_out:
+        check.say(EXCLUDED, f"{name}: {x['record']}, {x['overlap']}: {x['reason']}. Differs in "
+                            f"{', '.join(x['differs_in']) or 'no other column'}. Its report says: "
+                            f"{' '.join(x['report'].split())}")
+    if others:
+        check.say("reported", f"{name}: a {NEAR} about a patient of another age, sex, race or "
+                              f"ethnicity is in {len(others)} records, such as "
+                              f"{others[0]['record']}. They stay in the search. The record file "
+                              "names all of them")
+
+
+def check_search(check: Check, leak: dict[str, Any], found: dict[str, Any]) -> list[str]:
+    """Holds the search's result against the decisions: nothing excluded may be in it, and
+    records that were only reported are named, and returned, if they were found."""
+    name, shown = leak["case"], {c["report_id"]: c["shown_as"] for c in found["candidates"]}
+    excluded, others = ([x["record"] for x in leak["affected_records"] if x["decision"] == decision]
+                        for decision in (EXCLUDED, REPORTED))
+    if excluded:
+        back = [record for record in excluded if record in shown]
+        check.verdict(not back, f"{name}: " + (
+            f"excluded, but found by the search: {', '.join(back)}" if back else
+            f"none of its {len(excluded)} excluded records is among the {len(shown)} reports "
+            "found"))
+    else:
+        check.say("note", f"{name}: no record was excluded from its search")
+    near = [record for record in others if record in shown]
+    if others:
+        places = [f"{record} ({f'kept as {shown[record]}' if shown[record] else 'not kept'})"
+                  for record in near]
+        check.say("reported", f"{name}: {len(near)} of its {len(others)} records with a {NEAR} are "
+                              f"among the reports found{': ' if near else ''}{', '.join(places)}")
+    return near
+
+
+def check_images(check: Check, encoder: rn50.RN50Encoder, cases: Sequence[Case]) -> bool:
+    """Does the encoder reproduce the stored vectors? A wrong image and a wrong resize are
+    measured too: the agreement means something only if these stay below it."""
+    if not cases:
+        check.say("note", "no stored vectors of held-out images to compare the encoder with")
+        return True
+    names = [c.source.get("study") or Path(c.source["image_file"]).name for c in cases]
+    match = [rn50.agreement(encoder.encode_image(c.image), c.stored_vector or ()) for c in cases]
+    other_image = max((rn50.agreement(a.stored_vector or (), b.stored_vector or ())
+                       for a, b in itertools.combinations(cases, 2)), default=None)
+    found = check.record["encoder_on_images"] = {
+        "needed": rn50.MIN_AGREEMENT, "agreement": dict(zip(names, match)),
+        "highest_between_two_different_images": other_image}
+    worst = min(range(len(cases)), key=match.__getitem__)
+    good = sum(value >= rn50.MIN_AGREEMENT for value in match)
+    ok = check.verdict(good == len(cases), (
+        f"RN50 reproduces the stored vectors of {good} of {len(cases)} held-out images. Lowest "
+        f"agreement {match[worst]:.6f} ({names[worst]}), needed {rn50.MIN_AGREEMENT}"
+        + (f"; two different images reach {other_image:.6f} at most" if other_image else "")))
+    for case, name, value in zip(cases, names, match):
+        if "question_id" in case.source:
+            print(f"         {case.name:<16}{name:<18}{value:.6f}")
+    resized = other_transforms(encoder, cases[worst])
+    found["image_resized_otherwise"] = {"image": names[worst], "agreement": resized}
+    print(f"         {names[worst]} resized another way:")
+    for how, value in resized.items():
+        print(f"         {how:<34}{value:.6f}")
+    return ok
+
+
+def check_reports(check: Check, encoder: rn50.RN50Encoder, index: ReportIndex) -> bool:
+    """Do the stored report vectors belong to these texts, in this order?"""
+    rows = range(0, len(index.texts), max(1, len(index.texts) // 100))
+    fresh = encoder.encode_texts([index.texts[row] for row in rows])
+    match = {index.report_ids[row]: rn50.agreement(vector, index.vectors[row])
+             for vector, row in zip(fresh, rows)}
+    check.record["encoder_on_reports"] = {"needed": rn50.MIN_AGREEMENT, "agreement": match}
+    worst = min(match, key=match.__getitem__)
+    good = sum(value >= rn50.MIN_AGREEMENT for value in match.values())
+    return check.verdict(
+        good == len(match),
+        f"{good} of {len(match)} report texts, spread over all {len(index.texts):,}, reproduce "
+        f"their stored vectors. Lowest agreement {match[worst]:.6f} ({worst})")
+
+
+def run_checks(args: argparse.Namespace, check: Check) -> int:
+    record = check.record
+    memory, card = record["ram_mib"], record["gpu"]
+    print(f"Code {record['environment']['code']}\nPython {sys.version.split()[0]}   "
+          f"RAM free {memory['available']} of {memory['total']} MiB")
     print(f"GPU {card['name']}, driver {card['driver']}, {card['used_mib']} of "
-          f"{card['total_mib']} MiB in use\n" if card else "GPU: no NVIDIA card reported\n")
-    inputs = Inputs(args)
+          f"{card['total_mib']} MiB in use. This check does not use it\n" if card
+          else "GPU: no NVIDIA card reported\n")
+    with check.step("find the files"):
+        inputs = Inputs(args)
+    record["dataset"] = describe_binding(inputs.spec)
+    record["files"], record["missing"] = inputs.found, inputs.missing
     if inputs.missing_data == ("report vectors",):
         print(f"\nThis makes the report vectors, once:\n{index_command(inputs)}")
     inputs.require(inputs.missing_data)
 
-    data = DATASETS[inputs.spec.dataset_id](inputs)
-    print(f"\nok       {data.summary}")
-    encoder = encoder_loader(inputs)()
-    print("ok       RN50 weights verified")
-    questions = data.default_cases()
-    cases = [c for c in questions + data.spot_checks() if c.stored_vector is not None]
-    if cases:
-        matches = [rn50.agreement(encoder.encode_image(c.image), c.stored_vector) for c in cases]
-        ok = min(matches) >= rn50.MIN_AGREEMENT
-        print(f"{'ok' if ok else 'FAILED':<9}RN50 reproduces the stored vectors of {len(cases)} "
-              f"held-out images: lowest agreement {min(matches):.6f}")
-        if not ok:
-            explain_mismatch(encoder, cases[matches.index(min(matches))])
-            return 2
-    else:
-        print("note     no stored vectors of held-out images to compare RN50 with")
-    rows = range(0, len(data.index.texts), max(1, len(data.index.texts) // 8))
-    fresh = encoder.encode_texts([data.index.texts[r] for r in rows])
-    matches = [rn50.agreement(v, data.index.vectors[r]) for v, r in zip(fresh, rows)]
-    ok = min(matches) >= rn50.MIN_AGREEMENT
-    print(f"{'ok' if ok else 'FAILED':<9}report vectors match the report texts of "
-          f"{len(matches)} rows: lowest agreement {min(matches):.6f}")
-    if not ok:
-        print(f"\nThe report vectors came from other texts or other weights. To make them "
+    print()
+    with check.step("load the data"):
+        data = DATASETS[inputs.spec.dataset_id](inputs)
+        questions = data.default_cases()
+        compared = list({case.source["image_file"]: case  # a question's image counts once
+                         for case in data.spot_checks() + questions
+                         if case.stored_vector is not None}.values())
+    record["label"] = f"{data.label} {DISCLAIMER}"
+    check.say("ok", data.summary)
+    for note in data.notes:
+        check.say("note", note)
+    with check.step("look for leaks"):
+        leaks = check_leaks(check, data, questions)
+
+    with check.step("load RN50"):
+        encoder = encoder_loader(inputs)()
+    check.say("ok", f"RN50 weights verified: sha256 {encoder.sha256}")
+    record["environment"].update(encoder.versions, encoder_ran_on=encoder.device)
+    with check.step(f"compare {len(compared)} images"):
+        images_match = check_images(check, encoder, compared)
+    if not images_match:
+        return 2
+    with check.step("compare report texts"):
+        reports_match = check_reports(check, encoder, data.index)
+    if not reports_match:
+        print(f"\nThe report vectors came from other texts or other weights. This makes them "
               f"again:\n{index_command(inputs)}")
         return 2
 
-    print("\nWhat the search finds for the default questions. No answer is generated here.")
-    for case in questions:
-        show_evidence(case.name, case.source["image_file"], plain(case.question),
-                      retrieve(case, encoder, data.index, gamma=args.gamma))
+    record["retrieval"] = []
+    with check.step(f"search for {len(questions)} questions"):
+        for case, leak in zip(questions, leaks):
+            found = retrieve(case.for_search(), encoder, data.index, gamma=args.gamma)
+            record["retrieval"].append({
+                "case": case.name, "question": plain(case.question), "source": case.source,
+                "found_though_near_identical": check_search(check, leak, found), **found})
+    for found in record["retrieval"]:
+        show_evidence(found["case"], found["source"]["image_file"], found["question"], found)
 
-    if inputs.missing:
-        print("\nStill missing: " + ", ".join(inputs.missing) + ". Next: the download command.")
-        return 2
-    print("\nEverything is here. Next: the run command.")
-    return 0
+    return 2 if any(finding["state"] == "FAILED" for finding in record["findings"]) else 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """Everything before the model. A stop is recorded with its reason and what came first."""
+    check = Check(RECORDS / utc_stamp() / "check.json", args)
+    try:
+        return run_checks(args, check)
+    except BaseException as exc:
+        check.record["error"] = {"type": type(exc).__name__, "message": str(exc)}
+        raise
+    finally:
+        check.close()
 
 
 # ---------------------------------------------------------------------- index
@@ -698,20 +1213,33 @@ def server_version(server: Path) -> str:
 
 
 def show_evidence(name: str, image: Any, question: str, found: dict[str, Any] | None) -> None:
-    print("\n" + "=" * 78)
+    print("\n" + "=" * 100)
     print(f"{name}   {image}")
     print(f"Question: {question}")
     if found is None:
         return
-    pick, match = found["selection"], found["stored_vector_match"]
-    print(f"Encoder check: {'no stored vector' if match is None else f'{match:.6f}'}")
-    print(f"Kept {pick['kept']} of {len(found['candidates'])} reports "
-          f"(scale {pick['scale']:.2f}, gamma {pick['gamma']:g})")
+    pick, match, times = found["selection"], found["stored_vector_match"], found["timings_s"]
+    print(f"Encoder check: {'no stored vector' if match is None else f'{match:.6f}'}   "
+          f"Seconds: image {times['encode_image']:.2f}, search {times['search']:.2f}, "
+          f"encoding the reports again {times['check_reports']:.2f}")
+    why = (f"the next one is further behind than gamma {pick['gamma']:g} allows"
+           if pick["stopped_early"] else
+           f"no gap is above gamma {pick['gamma']:g}, and {pick['k_max']} is the most allowed")
+    print(f"Kept {pick['kept']} of {len(found['candidates'])}: {why}. "
+          f"A gap is the score difference to the next report times {pick['scale']:.2f}")
+    for skipped in found["left_out"]:
+        rank = skipped["would_have_ranked"]
+        print(f"Left out: {skipped['report_id']}, score {skipped['score']:.4f}, "
+              + (f"would have been number {rank}" if rank else "too far away to be found anyway"))
+    gaps = iter(pick["gaps"])
     for c in found["candidates"]:
-        mark = f"[{c['shown_as']}]" if c["shown_as"] else "same" if c["same_text_as"] else ""
-        words = " ".join(c["text"].split())
-        print(f"  {mark:<5}{c['score']:.4f}  {c['report_id']}  "
-              f"{words[:90]}{'...' if len(words) > 90 else ''}")
+        gap = None if c["same_text_as"] else next(gaps, None)
+        print(f"{c['rank']:>4}  {c['score']:.4f}  {c['report_id']}  "
+              + (f"kept as [{c['shown_as']}]" if c["shown_as"] else
+                 f"same text as {c['same_text_as']}" if c["same_text_as"] else "not kept")
+              + (f", gap {gap:.3f}" if gap is not None else ""))
+        print(textwrap.fill(" ".join(c["text"].split()), 100, initial_indent=" " * 14,
+                            subsequent_indent=" " * 14))
 
 
 def show(record: dict[str, Any], path: Path) -> None:
@@ -760,7 +1288,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     data = DATASETS[inputs.spec.dataset_id](inputs)
     cases = ([own_case(data, args.image, args.question)] if args.image is not None
              else data.default_cases())
-    out_dir = inputs.project / "runs" / "workflow" / utc_stamp()
+    out_dir = RECORDS / utc_stamp()
     print(f"\n{data.label} {DISCLAIMER}\n")
     records = run_cases(
         cases,
@@ -814,15 +1342,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--server", type=Path, help="llama-server executable")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(errors="replace")  # type: ignore[union-attr]
+        stream.reconfigure(errors="replace", line_buffering=True)  # type: ignore[union-attr]
+    faulthandler.enable()
+    # Reasons go to the normal output: a saved or copied output must not lack them.
     try:
         return COMMANDS[args.command](args)
     except (M1Error, ExplorerError, ImageReadError, PngReadError, SettingsError,
             iu_embed.EmbedRefusal, config.ConfigError, OSError) as exc:
-        print(f"\nSTOPPED: {exc}", file=sys.stderr)
+        print(f"\nSTOPPED: {exc}")
         return 2
     except ImportError as exc:
-        print(f"\nSTOPPED: {exc}. Use the Python that has torch (.venv-s3).", file=sys.stderr)
+        print(f"\nSTOPPED: {exc}. Use the Python that has torch (.venv-s3).")
+        return 2
+    except Exception:  # noqa: BLE001 - a fault in this tool: show all of it
+        print(f"\nSTOPPED by an unexpected error:\n{traceback.format_exc()}")
         return 2
 
 

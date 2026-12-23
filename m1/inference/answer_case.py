@@ -10,6 +10,9 @@ Every run writes a record, including a failed one. Two checks guard the evidence
 * each candidate report is encoded again and must reproduce the vector that was
   searched, so the text shown is the text that was scored.
 
+The search gets a :class:`SearchInput`: the image and the reports to leave out. It never
+gets the question, the published answer or anything else known about the patient.
+
 Nothing here knows a dataset by name. Metric, search depth and vector size come from the
 index's :class:`DatasetSpec`; the wording for its images comes from the caller.
 """
@@ -27,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from m1 import config
 from m1.dataset import DatasetSpec, describe_binding, require_compatible
@@ -68,6 +71,17 @@ class WorkflowError(InferenceError):
 
 
 @dataclass(frozen=True)
+class SearchInput:
+    """All that search and context selection get to see of a :class:`Case`."""
+
+    name: str
+    image: Any
+    #: Used only to check the encoder. The search uses the vector made from the image.
+    stored_vector: Sequence[float] | None
+    leave_out: Mapping[str, str]
+
+
+@dataclass(frozen=True)
 class Case:
     """An image and a question, plus where both came from."""
 
@@ -79,6 +93,12 @@ class Case:
     source: Mapping[str, Any] = field(default_factory=dict)
     #: The stored vector of a dataset image, used only to check the encoder.
     stored_vector: Sequence[float] | None = None
+    #: Reports the search must skip for this case, and why. A training record that repeats
+    #: a test patient's own words would otherwise show the model that patient's report.
+    leave_out: Mapping[str, str] = field(default_factory=dict)
+
+    def for_search(self) -> SearchInput:
+        return SearchInput(self.name, self.image, self.stored_vector, self.leave_out)
 
 
 @dataclass(frozen=True)
@@ -102,15 +122,22 @@ class ReportIndex:
                 f"and {len(self.vectors)} vectors, or a vector of another size"
             )
 
-    def search(self, queries: Sequence[Sequence[float]]) -> tuple[tuple[Ranked, ...], ...]:
+    def search(
+        self, queries: Sequence[Sequence[float]], *, skip_rows: Iterable[int] = ()
+    ) -> tuple[tuple[Ranked, ...], ...]:
         """The closest reports for each query, by the metric and depth the spec declares."""
         rules = require_compatible(self.spec)
         if rules.tie_break != "score_desc,id_asc" or rules.similarity_transform is not None:
             raise WorkflowError(f"{self.spec.dataset_id} declares a ranking this search lacks")
         return search_auto(
             range(len(self.texts)), self.vectors, queries, rules.k_store, metric=rules.metric,
-            backend="numpy" if numpy_available() else "stdlib",
+            exclude_ids=skip_rows, backend=exact_backend(),
         ).results
+
+
+def exact_backend() -> str:
+    """The exact search's fast form where NumPy exists; both rank alike."""
+    return "numpy" if numpy_available() else "stdlib"
 
 
 def plain(question: str) -> str:
@@ -118,23 +145,24 @@ def plain(question: str) -> str:
     return " ".join(question.replace("<image>", " ").split())
 
 
+def evidence_packet(name: str, retrieval: Mapping[str, Any]) -> EvidencePacket:
+    """The kept reports as the harness carries them."""
+    kept = [c for c in retrieval["candidates"] if c["shown_as"]]
+    return EvidencePacket(
+        query_id=name,
+        document_ids=tuple(c["report_id"] for c in kept),
+        texts=tuple(c["text"] for c in kept),
+        k=len(kept),
+        gamma=retrieval["selection"]["gamma"],
+        corpus_artifact_sha256=retrieval["corpus"]["vectors_sha256"],
+    )
+
+
 def build_request(case: Case, retrieval: Mapping[str, Any]) -> InferenceRequest:
     """The harness's request; it refuses an empty question and mismatched evidence."""
-    kept = [c for c in retrieval["candidates"] if c["shown_as"]]
     return InferenceRequest(
-        request_id=case.name,
-        query_id=case.name,
-        question=plain(case.question),
-        condition=RAG,
-        packet=EvidencePacket(
-            query_id=case.name,
-            document_ids=tuple(c["report_id"] for c in kept),
-            texts=tuple(c["text"] for c in kept),
-            k=len(kept),
-            gamma=retrieval["selection"]["gamma"],
-            corpus_artifact_sha256=retrieval["corpus"]["vectors_sha256"],
-        ),
-    )
+        request_id=case.name, query_id=case.name, question=plain(case.question),
+        condition=RAG, packet=evidence_packet(case.name, retrieval))
 
 
 def build_prompt(request: InferenceRequest, image_kind: str) -> str:
@@ -152,7 +180,7 @@ def png_bytes(image: Any) -> bytes:
 
 
 def retrieve(
-    case: Case, encoder: Any, index: ReportIndex, *, gamma: float = DEFAULT_GAMMA
+    case: SearchInput, encoder: Any, index: ReportIndex, *, gamma: float = DEFAULT_GAMMA
 ) -> dict[str, Any]:
     """Encode the image, search the reports, check the matches, choose how many to keep."""
     clock = time.perf_counter()
@@ -168,13 +196,23 @@ def retrieve(
                 f"(cosine {match:.6f}, need {MIN_AGREEMENT}); search results would be meaningless"
             )
 
+    skipped = [row for row, name in enumerate(index.report_ids) if name in case.leave_out]
+    if absent := set(case.leave_out) - {index.report_ids[row] for row in skipped}:
+        raise WorkflowError(f"to be left out, but not in the index: {', '.join(sorted(absent))}")
     clock = time.perf_counter()
     candidates = [
         {"rank": r.rank, "report_id": index.report_ids[r.item_id], "score": r.score,
          "text": index.texts[r.item_id], "row": r.item_id}
-        for r in index.search([query])[0]
+        for r in index.search([query], skip_rows=skipped)[0]
     ]
     search_s = time.perf_counter() - clock
+    left_out = []
+    for row in skipped:
+        name, score = index.report_ids[row], agreement(query, index.vectors[row])
+        closer = sum(c["score"] >= score for c in candidates)
+        left_out.append({
+            "report_id": name, "reason": case.leave_out[name], "score": score,
+            "would_have_ranked": closer + 1 if closer < len(candidates) else None})
 
     clock = time.perf_counter()
     for candidate, vector in zip(
@@ -210,6 +248,7 @@ def retrieve(
         "corpus": {"reports": len(index.report_ids), "vectors_sha256": index.vectors_sha256,
                    **index.source},
         "candidates": candidates,
+        "left_out": left_out,
         "selection": {
             "rule": RULE, "paper_rule": False, "kept": chosen.k, "gamma": gamma,
             "gamma_tuned": False, "scale": encoder.logit_scale, "k_max": config.K_MAX,
@@ -217,8 +256,7 @@ def retrieve(
         },
         "timings_s": {"encode_image": encode_s, "search": search_s, "check_reports": check_s},
     }
-    packet = build_request(case, found).packet
-    found["evidence_sha256"] = packet.digest if packet else None
+    found["evidence_sha256"] = evidence_packet(case.name, found).digest
     return found
 
 
@@ -227,7 +265,8 @@ def _error(exc: Exception) -> dict[str, str]:
 
 
 def _retrieve_all(
-    cases: Sequence[Case], load_encoder: Callable[[], Any], index: ReportIndex, gamma: float
+    cases: Sequence[SearchInput], load_encoder: Callable[[], Any], index: ReportIndex,
+    gamma: float,
 ) -> tuple[list[dict[str, Any]], int | None]:
     """For each case ``{"found": ...}`` or ``{"error": ...}``, and this process's peak memory."""
     results: list[dict[str, Any]] = []
@@ -333,16 +372,24 @@ def run_cases(
     try:
         with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as pool:
             results, retrieval_peak = pool.submit(
-                _retrieve_all, cases, load_encoder, index, gamma).result()
+                _retrieve_all, [case.for_search() for case in cases], load_encoder, index,
+                gamma).result()
     except Exception as exc:  # noqa: BLE001 - the encoder did not load, or its process died
         results = [{"error": _error(exc)}] * len(cases)
-    for record, result in zip(records, results):
-        if "error" in result:
-            fail(record, result["error"])
+    for case, record, result in zip(cases, records, results):
+        error = result.get("error")
+        if error is None:
+            record["retrieval"] = result["found"]
+            try:
+                build_request(case, result["found"])  # refuses before the model is loaded
+            except InferenceError as exc:
+                error = _error(exc)
+        if error is None:
+            record["stage"] = "generation"
         else:
-            record["retrieval"], record["stage"] = result["found"], "generation"
+            fail(record, error)
 
-    ready = [(c, r) for c, r in zip(cases, records) if r["retrieval"] is not None]
+    ready = [(c, r) for c, r in zip(cases, records) if r["error"] is None]
     if ready:
         say("Loading MedGemma. The first load can take a few minutes")
         try:
