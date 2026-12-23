@@ -1,0 +1,66 @@
+/* The workbench page; colours and type come from styles.css. */
+.site-nav a[aria-current="page"] { color: var(--paper); }
+.site-nav a[aria-current="page"]::after { right: 0; }
+
+.wb {
+  display: grid;
+  grid-template-columns: minmax(280px, 400px) minmax(0, 1fr);
+  gap: clamp(28px, 4vw, 64px);
+  padding: 40px var(--page-x) 80px;
+  align-items: start;
+}
+.wb h1 { font: 600 32px/1.2 var(--serif); margin: 0 0 8px; }
+.wb h2 { font: 600 22px/1.3 var(--serif); margin: 0 0 12px; }
+.wb-note { color: var(--paper-2); font-size: 14px; margin: 0 0 20px; }
+
+.wb-form { position: sticky; top: 125px; }
+.wb-drop {
+  position: relative; display: grid; place-items: center; min-height: 200px;
+  border: 1px dashed var(--line-strong); border-radius: 6px; background: var(--bg-raise);
+  cursor: pointer; text-align: center; overflow: hidden; margin-bottom: 18px;
+}
+.wb-drop:hover, .wb-drop.over, .wb-drop:focus-within { border-color: var(--accent); }
+.wb-drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.wb-drop img { max-height: 300px; object-fit: contain; }
+.wb-drop small { display: block; color: var(--paper-3); }
+
+.wb-field { display: block; font-size: 14px; color: var(--paper-2); margin-bottom: 16px; }
+.wb-field textarea, .wb-field select {
+  display: block; width: 100%; margin-top: 6px; padding: 10px 12px; font: 16px/1.4 var(--sans);
+  color: var(--paper); background: var(--bg-raise); border: 1px solid var(--line-strong);
+  border-radius: 4px; resize: vertical;
+}
+.wb-row { display: grid; gap: 0; }
+.wb-more { margin-bottom: 18px; font-size: 14px; color: var(--paper-2); }
+.wb-more summary { cursor: pointer; margin-bottom: 10px; }
+.wb-go {
+  width: 100%; padding: 13px; border: 0; border-radius: 4px; cursor: pointer;
+  background: var(--accent); color: var(--accent-ink); font-weight: 600;
+}
+.wb-go:disabled { background: var(--bg-raise2); color: var(--paper-3); cursor: not-allowed; }
+.wb-problem { color: var(--warn); font-size: 14px; overflow-wrap: anywhere; }
+
+.wb-empty { color: var(--paper-3); margin-top: 60px; }
+.wb-answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 32px; }
+.wb-answer dt { color: var(--paper-3); font-size: 13px; margin-top: 12px; }
+.wb-answer dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.wb-answer .lead { font: 20px/1.45 var(--serif); }
+.wb-block { margin-bottom: 40px; }
+.wb-warning { color: var(--warn); margin: 6px 0; font-size: 15px; }
+.wb-meta { color: var(--paper-3); font-size: 13px; overflow-wrap: anywhere; }
+
+.wb-records { list-style: none; margin: 18px 0; padding: 0; }
+.wb-records > li {
+  display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 18px;
+  padding: 18px 0; border-top: 1px solid var(--line);
+}
+.wb-records img { width: 96px; height: 96px; object-fit: cover; border-radius: 4px; background: var(--bg-raise); }
+.wb-records .out { opacity: 0.55; }
+.wb-records p { margin: 0 0 6px; }
+.wb-records blockquote { margin: 0 0 6px; }
+.wb-cite { color: var(--accent); font-weight: 600; margin-right: 8px; }
+
+@media (max-width: 860px) {
+  .wb { grid-template-columns: 1fr; }
+  .wb-form { position: static; }
+}

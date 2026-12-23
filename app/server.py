@@ -15,7 +15,8 @@ fixture banner (tests/local demo only).
 
 Read-only by construction: the result store opens in-memory unless the
 operator explicitly sets ``M1_APP_DATABASE_URL``, and no explorer route can
-write anywhere.
+write anywhere. Only the workbench (:mod:`app.workbench`, page ``/workbench``) writes: one
+record per question, under the ``home`` of ``mmed.toml``.
 """
 
 from __future__ import annotations
@@ -51,6 +52,10 @@ def create_app():
     from app.routes import register_explorer_routes
 
     register_explorer_routes(app, ExplorerService(settings))
+
+    from app.workbench import Workbench, open_configured_project, register_workbench_routes
+
+    register_workbench_routes(app, Workbench(open_configured_project))
 
     if not STATIC_DIR.is_dir():
         raise api.AppUnavailableError(

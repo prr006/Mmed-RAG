@@ -83,6 +83,7 @@ from m1.inference.answer_case import (  # noqa: E402
 )
 from m1.inference.harness import NO_RAG, RAG  # noqa: E402
 from m1.inference.telemetry import NO_WINDOW, gpu, process_peak_mib, ram_mib  # noqa: E402
+from m1.multidomain.images import SAME_PICTURE, likeness, outline  # noqa: E402
 from m1.retrieval.context_selection import DEFAULT_GAMMA  # noqa: E402
 from m1.retrieval.numpy_backend import search_auto  # noqa: E402
 from tools import iu_embed  # noqa: E402
@@ -263,12 +264,6 @@ NEAR_SHARE = 0.8
 #: Shorter texts count only if they are identical: a few words agree by chance.
 MIN_WORDS = 8
 
-#: From this likeness on, two pictures count as the same one. Tried on other retina pictures
-#: (DRIVE, HEI-MED, FIRE, laser scans of one patient): 23,572 pairs of different eyes had 0.28
-#: at most. Copies saved as JPEG, brighter, noisier, moved by 3 % or turned by 2 degrees had
-#: at least 0.49, and the 28 second photos of the same eye at least 0.63.
-SAME_PICTURE = 0.4
-
 #: What happens with a training record that overlaps with a test patient.
 EXCLUDED, REPORTED, UNUSABLE = "excluded", "reported only", "question not usable"
 
@@ -294,30 +289,6 @@ def text_overlap(own: Sequence[str], other: Sequence[str]) -> tuple[str, float] 
         return INSIDE, 1.0
     share = sum(block.size for block in blocks) / len(short)
     return (NEAR, share) if share >= NEAR_SHARE else None
-
-
-def outline(picture: Any) -> Any:
-    """A picture's pattern (vessels, optic disc) without its brightness and contrast: the
-    phases of its waves with 3 to 32 periods, scaled so that an equal outline gives 1."""
-    import numpy
-    from PIL import Image
-
-    width, height = 128, 166  # a quarter of FairVLMed's 512 x 664
-    small = numpy.asarray(picture.convert("L").resize((width, height), Image.BOX), float)
-    window = numpy.outer(numpy.hanning(height), numpy.hanning(width))
-    waves = numpy.fft.rfft2((small - small.mean()) * window)
-    periods = numpy.hypot(numpy.fft.fftfreq(height, 1 / height)[:, None],
-                          numpy.arange(waves.shape[1]))
-    waves[(periods <= 3) | (periods > 32)] = 0
-    phases = waves / numpy.maximum(abs(waves), 1e-9)
-    return phases / (numpy.sqrt(numpy.fft.irfft2(abs(phases) ** 2, small.shape)[0, 0]) or 1)
-
-
-def likeness(one: Any, other: Any) -> float:
-    """1 for the same outline, also if it was moved; about 0.1 for different eyes."""
-    import numpy
-
-    return float(numpy.fft.irfft2(one * other.conj()).max())
 
 
 def altered(picture: Any) -> Any:

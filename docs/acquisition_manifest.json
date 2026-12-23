@@ -1,0 +1,398 @@
+{
+  "schema": "mmed.acquisition/1",
+  "checked_on": "2026-12-23",
+  "sources": [
+    {
+      "id": "medsiglip-448",
+      "role": "encoder",
+      "title": "MedSigLIP-448",
+      "homepage": "https://huggingface.co/google/medsiglip-448",
+      "license": "Health AI Developer Foundations terms (accept them on Hugging Face first)",
+      "license_url": "https://developers.google.com/health-ai-developer-foundations/terms",
+      "method": "files",
+      "domain": null,
+      "status": "LEGACY: Google's repository says so since 2026-12-13 and points to EmbeddingGemma for biomedicine for new work; the weights stay available",
+      "account_needed": true,
+      "download_bytes": 3516510000,
+      "files": [
+        {
+          "name": "model.safetensors",
+          "url": "https://huggingface.co/google/medsiglip-448/resolve/9cea28a1a1195f665105faa6e8544c112fd960a4/model.safetensors",
+          "size": 3513309984,
+          "sha256": "3e1722b8100cca8b87cfe16e42140737aa6d312854e9e6bc24dff6db70e21d72",
+          "git_sha1": null
+        },
+        {
+          "name": "spiece.model",
+          "url": "https://huggingface.co/google/medsiglip-448/resolve/9cea28a1a1195f665105faa6e8544c112fd960a4/spiece.model",
+          "size": 798330,
+          "sha256": "1e5036bed065526c3c212dfbe288752391797c4bb1a284aa18c9a0b23fcaf8ec",
+          "git_sha1": null
+        },
+        {
+          "name": "config.json",
+          "url": "https://huggingface.co/google/medsiglip-448/resolve/9cea28a1a1195f665105faa6e8544c112fd960a4/config.json",
+          "size": 879,
+          "sha256": null,
+          "git_sha1": "24cb961fcf9807281860ea6dd9a0294f78924512"
+        },
+        {
+          "name": "preprocessor_config.json",
+          "url": "https://huggingface.co/google/medsiglip-448/resolve/9cea28a1a1195f665105faa6e8544c112fd960a4/preprocessor_config.json",
+          "size": 360,
+          "sha256": null,
+          "git_sha1": "fd9a857d8de35f6a38e6c6d1678335bd420c64bb"
+        },
+        {
+          "name": "special_tokens_map.json",
+          "url": "https://huggingface.co/google/medsiglip-448/resolve/9cea28a1a1195f665105faa6e8544c112fd960a4/special_tokens_map.json",
+          "size": 455,
+          "sha256": null,
+          "git_sha1": "77fa77122073e6bd9b0f50a5a07117a373d6dc28"
+        },
+        {
+          "name": "tokenizer.json",
+          "url": "https://huggingface.co/google/medsiglip-448/resolve/9cea28a1a1195f665105faa6e8544c112fd960a4/tokenizer.json",
+          "size": 2399357,
+          "sha256": null,
+          "git_sha1": "6d6fd0bd6cc263099dc98e4fa383f90c9baa3521"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "url": "https://huggingface.co/google/medsiglip-448/resolve/9cea28a1a1195f665105faa6e8544c112fd960a4/tokenizer_config.json",
+          "size": 809,
+          "sha256": null,
+          "git_sha1": "4df9a5f8d3e8ef7e08cdc0ac5bf1cc9ef0e4eef7"
+        }
+      ],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": [
+        "reads at most 64 text tokens, so longer reports are cut",
+        "PMC-OA is reported to be among its training data; its PMC-OA scores may be flattered (third-party statement, not checked)"
+      ]
+    },
+    {
+      "id": "biomedclip",
+      "role": "encoder",
+      "title": "BiomedCLIP",
+      "homepage": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224",
+      "license": "MIT",
+      "license_url": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224/blob/main/LICENSE.md",
+      "method": "files",
+      "domain": null,
+      "status": "available",
+      "account_needed": false,
+      "download_bytes": 784611000,
+      "files": [
+        {
+          "name": "open_clip_pytorch_model.bin",
+          "url": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224/resolve/9f341de24bfb00180f1b847274256e9b65a3a32e/open_clip_pytorch_model.bin",
+          "size": 783705670,
+          "sha256": "52cc993c5c5ff962bd0c60931874bc001e7e9b41666a385530f4a036294576be",
+          "git_sha1": null
+        },
+        {
+          "name": "open_clip_config.json",
+          "url": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224/resolve/9f341de24bfb00180f1b847274256e9b65a3a32e/open_clip_config.json",
+          "size": 707,
+          "sha256": null,
+          "git_sha1": "127246c8e2bdbec4fff72874d2814f92ac77a403"
+        },
+        {
+          "name": "special_tokens_map.json",
+          "url": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224/resolve/9f341de24bfb00180f1b847274256e9b65a3a32e/special_tokens_map.json",
+          "size": 125,
+          "sha256": null,
+          "git_sha1": "a8b3208c2884c4efb86e49300fdd3dc877220cdf"
+        },
+        {
+          "name": "tokenizer.json",
+          "url": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224/resolve/9f341de24bfb00180f1b847274256e9b65a3a32e/tokenizer.json",
+          "size": 679168,
+          "sha256": null,
+          "git_sha1": "12dad549bdbaebc16053beef12821e667968ec20"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "url": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224/resolve/9f341de24bfb00180f1b847274256e9b65a3a32e/tokenizer_config.json",
+          "size": 394,
+          "sha256": null,
+          "git_sha1": "42046bd361a033a24264dc41de1fe6cafd68072f"
+        },
+        {
+          "name": "vocab.txt",
+          "url": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224/resolve/9f341de24bfb00180f1b847274256e9b65a3a32e/vocab.txt",
+          "size": 225062,
+          "sha256": null,
+          "git_sha1": "9d65c8495e044c70ce1a30e2ae8e2f0b3738dbae"
+        }
+      ],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": [
+        "trained on figures from PubMed Central, so its PMC-OA scores may be flattered"
+      ]
+    },
+    {
+      "id": "rn50-cc12m",
+      "role": "encoder",
+      "title": "RN50-CC12M (existing pipeline)",
+      "homepage": "https://huggingface.co/thaottn/OpenCLIP-resnet50-CC12M",
+      "license": "none stated in this project's records; check the model page",
+      "license_url": "https://huggingface.co/thaottn/OpenCLIP-resnet50-CC12M",
+      "method": "files",
+      "domain": null,
+      "status": "already on the laptop; general photographs, no medical training",
+      "account_needed": false,
+      "download_bytes": 408291932,
+      "files": [
+        {
+          "name": "open_clip_model.safetensors",
+          "url": "https://huggingface.co/thaottn/OpenCLIP-resnet50-CC12M/resolve/main/open_clip_model.safetensors",
+          "size": 408291932,
+          "sha256": "3c35fde8157cb414d4c6d04be39c69d16077b4ba8c604d1549f1f7511df16972",
+          "git_sha1": null
+        }
+      ],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": []
+    },
+    {
+      "id": "qwen3-vl-4b",
+      "role": "generator",
+      "title": "Qwen3-VL-4B-Instruct GGUF",
+      "homepage": "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF",
+      "method": "files",
+      "domain": null,
+      "status": "reported to be on the laptop already",
+      "account_needed": false,
+      "download_bytes": 2951255968,
+      "files": [
+        {
+          "name": "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+          "url": "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+          "size": 2497281664,
+          "sha256": "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a",
+          "git_sha1": null
+        },
+        {
+          "name": "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+          "url": "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+          "size": 453974304,
+          "sha256": "30ba2c7dd3127a4561b6cba9d13d0f711c91bdb38742e2f56d73c8cb596bd06d",
+          "git_sha1": null
+        }
+      ],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": [
+        "a general model, not trained for medicine"
+      ]
+    },
+    {
+      "id": "llama-b13649",
+      "role": "runtime",
+      "title": "llama.cpp b13649, Windows Vulkan",
+      "homepage": "https://github.com/ggml-org/llama.cpp/releases/tag/b13649",
+      "license": "MIT",
+      "license_url": "https://github.com/ggml-org/llama.cpp/blob/master/LICENSE",
+      "method": "files",
+      "domain": null,
+      "status": "reported to be on the laptop already",
+      "account_needed": false,
+      "download_bytes": 31158618,
+      "files": [
+        {
+          "name": "llama-b13649-bin-win-vulkan-x64.zip",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13649/llama-b13649-bin-win-vulkan-x64.zip",
+          "size": 31158618,
+          "sha256": "f9df44cb91b6fb903ef6741c69f376ae4b383eca11d2515a6f1bc06a4a5a0a79",
+          "git_sha1": null
+        }
+      ],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": []
+    },
+    {
+      "id": "iu-xray",
+      "role": "dataset",
+      "title": "IU-Xray / Open-i",
+      "homepage": "https://openi.nlm.nih.gov/faq",
+      "license": "CC BY-NC-ND 4.0 (collection statement)",
+      "license_url": "https://openi.nlm.nih.gov/faq",
+      "method": "iu-ingest",
+      "domain": "radiology",
+      "status": "the site showed a maintenance page on 2026-12-23; retry later",
+      "account_needed": false,
+      "download_bytes": null,
+      "files": [],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": [
+        "images: python tools\\iu_ingest.py --data-root <root> --annotations-root vendor\\upstream\\data",
+        "annotations: the MMed-RAG repository's data/ folder at the commit in vendor/PIN",
+        "do not pass the images on (NLM request)"
+      ]
+    },
+    {
+      "id": "fairvlmed",
+      "role": "dataset",
+      "title": "Harvard-FairVLMed, the project's 10,000 records",
+      "homepage": "https://github.com/Harvard-Ophthalmology-AI-Lab/FairCLIP",
+      "license": "CC BY-NC-ND 4.0",
+      "license_url": "https://github.com/Harvard-Ophthalmology-AI-Lab/FairCLIP",
+      "method": "existing",
+      "domain": "ophthalmology",
+      "status": "already on the laptop; used in place, never changed",
+      "account_needed": false,
+      "download_bytes": null,
+      "files": [],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": [
+        "this is the published 10,000-record release this project already holds"
+      ]
+    },
+    {
+      "id": "pmc-oa-pathology",
+      "role": "dataset",
+      "title": "PMC-OA, histology figures only",
+      "homepage": "https://huggingface.co/datasets/axiong/pmc_oa",
+      "license": "each article's own licence, looked up at Europe PMC and stored per record",
+      "license_url": "https://www.ncbi.nlm.nih.gov/pmc/tools/openftlist/",
+      "method": "pmc-oa",
+      "domain": "pathology",
+      "status": "available",
+      "account_needed": false,
+      "download_bytes": 750000000,
+      "files": [
+        {
+          "name": "pmc_oa.jsonl",
+          "url": "https://huggingface.co/datasets/axiong/pmc_oa/resolve/1d2296e9c022a24e82a47e524d53f0915b98c926/pmc_oa.jsonl",
+          "size": 454568741,
+          "sha256": "05702cd5fb41ebf55a7226ca3c53e68edff4b4455224d7e6ff9d01157f5aaf23",
+          "git_sha1": null
+        },
+        {
+          "name": "images.zip",
+          "url": "https://huggingface.co/datasets/axiong/pmc_oa/resolve/1d2296e9c022a24e82a47e524d53f0915b98c926/images.zip",
+          "size": 22746087463,
+          "sha256": null,
+          "git_sha1": null
+        }
+      ],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": [
+        "images.zip is never downloaded whole; the size is an estimate",
+        "figures whose article has no stated licence are left out"
+      ]
+    },
+    {
+      "id": "ham10000",
+      "role": "dataset",
+      "title": "HAM10000 from the ISIC Archive (collection 212)",
+      "homepage": "https://api.isic-archive.com/collections/212/",
+      "license": "CC BY-NC 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
+      "method": "isic",
+      "domain": "dermatology",
+      "status": "available; Harvard Dataverse was unavailable on 2026-12-23",
+      "account_needed": false,
+      "download_bytes": 150000000,
+      "files": [],
+      "repository": null,
+      "commit": null,
+      "substitute": false,
+      "notes": [
+        "cite Tschandl et al., Sci. Data 5, 180161 (2018)",
+        "size is an estimate"
+      ]
+    },
+    {
+      "id": "covid-cxr-substitute",
+      "role": "dataset",
+      "title": "COVID-19 image data collection (X-rays)",
+      "homepage": "https://github.com/ieee8023/covid-chestxray-dataset",
+      "license": "per image; only images marked with a Creative Commons licence are used",
+      "license_url": "https://github.com/ieee8023/covid-chestxray-dataset",
+      "method": "git",
+      "domain": "radiology",
+      "status": "available",
+      "account_needed": false,
+      "download_bytes": null,
+      "files": [],
+      "repository": "https://github.com/ieee8023/covid-chestxray-dataset",
+      "commit": "78543292f8b01d5e0ed1d0e15dce71949f0657bb",
+      "substitute": true,
+      "notes": []
+    },
+    {
+      "id": "hei-med-substitute",
+      "role": "dataset",
+      "title": "HEI-MED fundus photographs",
+      "homepage": "https://github.com/lgiancaUTH/HEI-MED",
+      "license": "non-commercial research use only",
+      "license_url": "https://github.com/lgiancaUTH/HEI-MED#conditions-of-use",
+      "method": "git",
+      "domain": "ophthalmology",
+      "status": "available",
+      "account_needed": false,
+      "download_bytes": null,
+      "files": [],
+      "repository": "https://github.com/lgiancaUTH/HEI-MED",
+      "commit": "2d5b282e0f5c47d90b725855feb1f1e9f89b96eb",
+      "substitute": true,
+      "notes": []
+    },
+    {
+      "id": "melanocytic-he-substitute",
+      "role": "dataset",
+      "title": "H&E panels from ten PMC articles",
+      "homepage": "https://github.com/MartiHan/melanocytic_lesions_dataset",
+      "license": "each article's own licence; the repository states none for the collection",
+      "license_url": "https://github.com/MartiHan/melanocytic_lesions_dataset",
+      "method": "git",
+      "domain": "pathology",
+      "status": "available",
+      "account_needed": false,
+      "download_bytes": null,
+      "files": [],
+      "repository": "https://github.com/MartiHan/melanocytic_lesions_dataset",
+      "commit": "8054a2bf5e15ef28c8e92d978a672dbabc7073f3",
+      "substitute": true,
+      "notes": []
+    },
+    {
+      "id": "ham10000-mirror",
+      "role": "dataset",
+      "title": "HAM10000 images from a GitHub copy",
+      "homepage": "https://github.com/EvilPickle-PCSHSPT/HAM10000_Dataset",
+      "license": "CC BY-NC 4.0 (the dataset's; the copy itself states none)",
+      "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
+      "method": "git",
+      "domain": "dermatology",
+      "status": "available; prefer ham10000, which is the original archive",
+      "account_needed": false,
+      "download_bytes": null,
+      "files": [],
+      "repository": "https://github.com/EvilPickle-PCSHSPT/HAM10000_Dataset",
+      "commit": "84f67915d0d77c1c0b693d9af13db8353cd6bf78",
+      "substitute": true,
+      "notes": []
+    }
+  ]
+}

@@ -11,16 +11,26 @@ the protocol, decision record and negative findings that explain what is not.
 
 | | |
 |---|---|
-| Verification | **257 tests · 7 gates · 0 failures** (`python tools/m1_verify.py`) |
-| Dependencies | **none** — stdlib only, by decision (D29); no NumPy, pandas, pytest, FAISS or PyTorch |
+| Verification | **791 tests · 12 gates · 0 failures** (`python tools/m1_verify.py`) |
+| Dependencies | the gates need **none** (D29); the four-domain pipeline needs the `mmed` extra |
 | Dataset | **not included** — FairVLMed, CC BY-NC-ND 4.0; acquired and audited on the operator's machine |
 | GPU | none required for the current tree; see [Hardware](#hardware-rtx-2050-4-gb) |
-| Status | S0, S2, S5-core, S6, S7, S8-core, S9-core done · **S1 audit closed** (data acquired off-repo) · **S3/S4/S9/S10/S11 not started** |
+| Status | Four-domain pipeline written and tested on stand-in data; not yet run with a medical encoder or Qwen3-VL. No model has been trained |
+
+## Four-domain MMed-RAG
+
+Radiology, ophthalmology, pathology and dermatology with one shared image-text encoder,
+domain detection, FAISS indexes, Qwen3-VL-4B answers with and without retrieval, and evaluation.
+One command line (`tools/mmed.py`) and one page in the app (`/workbench`).
+**Start with [docs/FOUR_DOMAIN_GUIDE.md](docs/FOUR_DOMAIN_GUIDE.md)**: Windows commands,
+data and licences, methods, measured results and limits.
+
+The sections below describe the earlier ophthalmology-only retrieval milestone (M1).
 
 ## Quick start
 
 ```bash
-python3 tools/m1_verify.py          # 257 tests, 7 gates; exit 0 required
+python3 tools/m1_verify.py          # 791 tests, 12 gates; exit 0 required
 python3 tools/benchmark_index.py    # full-size synthetic index benchmark (~17 s)
 python3 tools/preflight_dataset.py  # S1 read-only preflight (--zip / --dataset-root / --annotations)
 python3 tools/audit_dataset.py     # S1 dataset audit: CSV vs tree, NPZ structure, labels
@@ -29,7 +39,9 @@ python3 tools/audit_dataset.py     # S1 dataset audit: CSV vs tree, NPZ structur
 Windows: see **[WINDOWS_MIGRATION.md](WINDOWS_MIGRATION.md)** — `set PYTHONUTF8=1` first, or a
 legacy console code page crashes the runner before it prints a result.
 
-## Implementation status
+## Implementation status (M1 record of 2026-12-19)
+
+Later work wrote S3 and S4 (`m1/embedding/`, `m1/train/`); the table is kept as it was then.
 
 Stage labels follow `docs/M1_RETRIEVAL_SPEC.md` §10 (the S0–S11 ladder). "Core" stages are the
 subset implemented here, with their gate.
@@ -154,7 +166,8 @@ docs/        feasibility report · M1 retrieval spec · decision record (D01–D
              S1_DATASET_RESOLUTION.md — the acquisition/audit resolution (D28 supersession)
              S1_HARDENING.md — 19-area defect register with dispositions, and the 10k rehearsal
 m1/          config.py (every scientific constant) · data/ · eval/ · retrieval/ · experiment/
-m1/tests/    12 gate modules + 2 fixture modules → 257 tests across 7 gates
+m1/multidomain/  the four-domain pipeline; tools/mmed.py is its command line
+m1/tests/    791 tests across 12 gates
 tools/       m1_verify (stdlib gate harness) · benchmark_index · preflight_dataset
              fingerprint_archive · audit_dataset · synthetic_dataset · m1_vendor.sh
 vendor/PIN   upstream commit 45ceed33eef4c443e5af3313da391f5edf6c16db
@@ -165,7 +178,7 @@ Start with `docs/M1_RETRIEVAL_SPEC.md` (what is being built and why),
 then `docs/M1_DECISION_RECORD.md` (every choice, with its rationale and status), then
 `PROVENANCE.md` (where each number came from).
 
-## Gates
+## Gates (the seven of M1; `tools/m1_verify.py` lists all twelve)
 
 | Gate | Tests | Covers |
 |---|---|---|

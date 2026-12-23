@@ -1,0 +1,43 @@
+# Four-domain MMed-RAG on the Windows laptop. Copy to mmed.toml in the project folder.
+# Write paths in 'single quotes', so that backslashes stay as they are.
+
+home = 'D:\data\mmed'            # everything new goes here; existing data is only read
+encoder = 'medsiglip-448'        # set this to what "compare" chooses
+
+# ---- main datasets -------------------------------------------------------------------
+[datasets.iu-xray]
+root = 'D:\data\IU-Xray'                                     # filled by tools\iu_ingest.py
+annotations = 'D:\Projects\MMed-RAG-workflow\vendor\upstream\data'
+
+[datasets.fairvlmed]
+root = 'D:\data\FairVLMed'                                   # used in place, never changed
+text_field = 'gpt4_summary'                                  # or 'note', the original words
+
+[datasets.pmc-oa-pathology]
+root = 'D:\data\mmed\raw\pmc-oa-pathology'
+
+[datasets.ham10000]
+root = 'D:\data\mmed\raw\ham10000'
+
+# ---- encoders to compare -------------------------------------------------------------
+[encoders.medsiglip-448]
+path = 'D:\data\mmed\models\medsiglip-448'
+
+[encoders.biomedclip]
+path = 'D:\data\mmed\models\biomedclip'
+
+[encoders.rn50-cc12m]
+path = 'D:\data\mmed\models\rn50-cc12m'                      # folder with open_clip_model.safetensors
+
+# ---- answering model -----------------------------------------------------------------
+[generator]
+server = 'D:\models\llama-b13649-bin-win-vulkan-x64\llama-server.exe'
+model = 'D:\models\qwen3-vl-4b\Qwen3VL-4B-Instruct-Q4_K_M.gguf'
+projector = 'D:\models\qwen3-vl-4b\mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf'
+# gpu_layers = 20                # by default llama.cpp fills the card and leaves 512 MB free
+
+# ---- optional, per domain ------------------------------------------------------------
+# [retrieval.radiology]
+# direction = 'image_to_text'    # image_to_image, text_to_text, text_to_image
+# k_max = 9
+# gamma = 0.5                    # smaller cuts the list sooner

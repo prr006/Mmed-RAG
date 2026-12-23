@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Ask about an image · MMed-RAG</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/workbench.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="disclaimer-bar" role="note">
+    <strong>Research demonstration only.</strong>
+    Not intended for diagnosis, clinical decisions, or patient care.
+  </div>
+  <header class="site-head">
+    <a class="wordmark" href="/#/home" aria-label="MMed-RAG home">
+      <span class="wordmark-text">MMed-RAG</span>
+    </a>
+    <nav class="site-nav" aria-label="Primary">
+      <a href="/workbench" aria-current="page">Ask</a>
+      <a href="/#/explore">Explore</a>
+      <a href="/#/findings">Research Findings</a>
+      <a href="/#/about">About</a>
+    </nav>
+  </header>
+
+  <main id="main" class="wb" tabindex="-1">
+    <form id="ask" class="wb-form" novalidate>
+      <h1>Ask about an image</h1>
+      <p id="setup" class="wb-note" role="status">Checking what is installed…</p>
+
+      <label class="wb-drop" id="drop" for="file">
+        <img id="preview" alt="The chosen image" hidden>
+        <span id="drop-text">Choose an image or drop it here<small>PNG or JPEG, up to 30 MB</small></span>
+        <input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff">
+      </label>
+
+      <label class="wb-field">Question
+        <textarea id="question" rows="3" maxlength="1000" placeholder="Is there a pleural effusion?"></textarea>
+      </label>
+
+      <div class="wb-row">
+        <label class="wb-field">Domain
+          <select id="domain"><option value="auto">Detect from the image</option></select>
+        </label>
+        <label class="wb-field">Answers
+          <select id="mode">
+            <option value="both">With and without retrieval</option>
+            <option value="rag">With retrieval</option>
+            <option value="no_rag">Without retrieval</option>
+            <option value="evidence">Retrieved records only</option>
+          </select>
+        </label>
+      </div>
+
+      <details class="wb-more">
+        <summary>Search method</summary>
+        <label class="wb-field">Compare
+          <select id="direction">
+            <option value="">Domain's default</option>
+            <option value="image_to_text">Image with texts</option>
+            <option value="image_to_image">Image with images</option>
+            <option value="text_to_text">Question with texts</option>
+            <option value="text_to_image">Question with images</option>
+          </select>
+        </label>
+      </details>
+
+      <button id="go" class="wb-go" type="submit" disabled>Ask</button>
+      <p id="problem" class="wb-problem" role="alert" hidden></p>
+    </form>
+
+    <section id="result" class="wb-result" aria-live="polite">
+      <p class="wb-empty">The answers and the records behind them appear here.</p>
+    </section>
+  </main>
+  <script src="/static/workbench.js" defer></script>
+</body>
+</html>

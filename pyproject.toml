@@ -12,6 +12,10 @@ dependencies = []
 s1 = ["pillow>=10"]
 s3 = ["torch>=2.2", "numpy>=1.26", "open-clip-torch>=2.24"]
 s5 = ["faiss-cpu>=1.8", "numpy>=1.26"]
+# Four-domain pipeline (m1/multidomain, tools/mmed.py). Install torch from its CUDA index first.
+mmed = ["numpy>=1.26", "pillow>=10", "faiss-cpu>=1.8", "torch>=2.2", "transformers>=4.51",
+        "open-clip-torch>=2.24", "timm>=1.0", "sentencepiece>=0.2", "fastapi>=0.110",
+        "uvicorn>=0.29", "safetensors>=0.4", "ftfy>=6", "tomli>=2; python_version < '3.11'"]
 dev = ["pytest>=8"]
 # Service-layer groundwork (app/): optional by design — the research pipeline
 # and every gate run without it; create_app() refuses by name when absent.
@@ -19,5 +23,5 @@ app = ["fastapi>=0.110", "uvicorn>=0.29", "psycopg[binary]>=3.1"]
 
 [tool.setuptools]
 packages = ["m1", "m1.data", "m1.retrieval", "m1.eval", "m1.experiment",
-            "m1.embedding", "m1.routing", "m1.inference", "m1.train",
+            "m1.embedding", "m1.multidomain", "m1.routing", "m1.inference", "m1.train",
             "m1.tests", "tools", "app"]

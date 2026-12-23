@@ -66,6 +66,10 @@ fixture can never be mistaken for the real experiment.
 
 ---
 
+**Ask** (`/workbench`) is the one page that computes: it searches the four-domain corpus for an
+uploaded image and lets Qwen3-VL answer with and without the found records. It needs `mmed.toml`
+and is described in [FOUR_DOMAIN_GUIDE.md](FOUR_DOMAIN_GUIDE.md). All other pages stay read-only.
+
 ## 2. Pages
 
 Four primary destinations — plain language first, technical detail only on
@@ -86,7 +90,7 @@ page, and `/api/health`.
 
 ---
 
-## 3. API (all `GET`, read-only)
+## 3. API of the explorer (all `GET`, read-only)
 
 | Endpoint | Purpose |
 | --- | --- |
