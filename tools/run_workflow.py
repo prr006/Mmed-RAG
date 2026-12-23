@@ -4,7 +4,11 @@
     python tools/run_workflow.py check       leaks, encoder, report vectors, search: no model
     python tools/run_workflow.py download    MedGemma 2 E4B (6.2 GB) and llama.cpp (31 MB)
     python tools/run_workflow.py run         two published test questions
+    python tools/run_workflow.py run --no-rag    the same two without any reports, as a control
     python tools/run_workflow.py run --image FILE --question "..."
+
+``--no-rag`` works for FairVLMed. The model gets the image and the question; nothing is
+encoded or searched, so neither RN50 nor any vectors are needed.
 
 ``--dataset`` is ``fairvlmed`` or ``iu-xray``; without it ``M1_APP_DATASET`` decides, as in
 the viewer. FairVLMed is the first engineering slice, not the proposed radiology system.
@@ -77,6 +81,7 @@ from m1.inference.answer_case import (  # noqa: E402
     retrieve,
     run_cases,
 )
+from m1.inference.harness import NO_RAG, RAG  # noqa: E402
 from m1.inference.telemetry import NO_WINDOW, gpu, process_peak_mib, ram_mib  # noqa: E402
 from m1.retrieval.context_selection import DEFAULT_GAMMA  # noqa: E402
 from m1.retrieval.numpy_backend import search_auto  # noqa: E402
@@ -143,6 +148,14 @@ class Inputs:
         self.spec = REGISTRY.get(args.dataset or settings.dataset_id)
         if self.spec.dataset_id not in DATASETS:
             raise WorkflowError(f"{self.spec.dataset_id} has no question workflow yet")
+        #: False with ``--no-rag``: then no encoder and no vectors are looked for, let alone read.
+        self.retrieval = not args.no_rag
+        if not self.retrieval:
+            if self.spec.dataset_id != "fairvlmed":
+                raise WorkflowError(f"--no-rag works with fairvlmed only, not with "
+                                    f"{self.spec.dataset_id}")
+            # The viewer opens the image vectors to count them, unless the path is empty.
+            settings = dataclasses.replace(settings, embeddings_path="")
         self.settings = dataclasses.replace(settings, dataset_id=self.spec.dataset_id)
         self.project = args.project.resolve()
         self.models = args.models
@@ -155,15 +168,16 @@ class Inputs:
         else:
             self._find_iu_xray(args)
 
-        self.rn50 = self._one("RN50 weights", args.rn50, self._rn50_candidates())
-        installed = importlib.util.find_spec("open_clip")
-        folders = [
-            self.project / "vendor/upstream/train/open_clip/src",
-            *([Path(installed.origin).parents[1]] if installed and installed.origin else []),
-            self.models / Path(OPEN_CLIP.name).stem,
-        ]
-        self.open_clip_src = self._one("OpenCLIP code", None, [
-            folder / "open_clip" / OPEN_CLIP_WORDS for folder in folders]).parents[1]
+        if self.retrieval:
+            self.rn50 = self._one("RN50 weights", args.rn50, self._rn50_candidates())
+            installed = importlib.util.find_spec("open_clip")
+            folders = [
+                self.project / "vendor/upstream/train/open_clip/src",
+                *([Path(installed.origin).parents[1]] if installed and installed.origin else []),
+                self.models / Path(OPEN_CLIP.name).stem,
+            ]
+            self.open_clip_src = self._one("OpenCLIP code", None, [
+                folder / "open_clip" / OPEN_CLIP_WORDS for folder in folders]).parents[1]
         self.missing_data = tuple(self.missing)
 
         model_dir = self.models / medgemma.MODEL_DIR
@@ -178,19 +192,21 @@ class Inputs:
     def _find_fairvlmed(self, args: argparse.Namespace) -> None:
         files = self.settings.explorer_files()
         root, records = Path(files["dataset_root"]), Path(files["records_path"])
-        self.annotations = self._one("report texts", args.annotations, [
-            root / "annotations" / "data_summary.csv", root / "data_summary.csv"])
+        self.annotations = self._one(
+            "report texts" if self.retrieval else "annotations", args.annotations, [
+                root / "annotations" / "data_summary.csv", root / "data_summary.csv"])
         self.records = self._one("image list", None, [records])
-        self.image_vectors = self._one("image vectors", None, [Path(files["embeddings_path"])])
-        self.report_vectors = self._one("report vectors", args.report_vectors, [
-            *self._made_earlier("text_embeddings.npy"),
-            records.parent / "text_embeddings.npy",
-            self.project / "runs/emb/p1_text/*/text_embeddings.npy"])
+        if self.retrieval:
+            self.image_vectors = self._one("image vectors", None, [Path(files["embeddings_path"])])
+            self.report_vectors = self._one("report vectors", args.report_vectors, [
+                *self._made_earlier("text_embeddings.npy"),
+                records.parent / "text_embeddings.npy",
+                self.project / "runs/emb/p1_text/*/text_embeddings.npy"])
+            self.noted_in = [path.with_name("manifest.json")
+                             for path in (self.image_vectors, self.report_vectors)]
         self.questions = self._one("test questions", None, [
             self.project / "vendor/upstream/data/test/vqa" / QUESTIONS.name,
             self.models / QUESTIONS.name])
-        self.noted_in = [path.with_name("manifest.json")
-                         for path in (self.image_vectors, self.report_vectors)]
 
     def _find_iu_xray(self, args: argparse.Namespace) -> None:
         self.annotations = self._one("annotations folder", args.annotations, [
@@ -405,21 +421,32 @@ class FairVLMed:
         "to use the same rule for every test question.",
         "Whether MedGemma saw these public questions or pictures when it was trained is unknown.",
     )
+    #: False in a run without retrieval: then there are no vectors, no report texts, no index.
+    with_vectors = True
 
-    def __init__(self, inputs: Inputs) -> None:
-        import numpy
+    def __init__(self, inputs: Inputs, *, with_vectors: bool = True) -> None:
+        if with_vectors:
+            import numpy
 
+        self.with_vectors = with_vectors
         self.inputs, declared = inputs, inputs.spec.embedding
         if sha256_file(inputs.records) != APPROVED_RECORDS_SHA256:
             raise WorkflowError(f"{inputs.records} is not the approved image list")
         entries = parse_records(read_records_json(inputs.records))
         build_alignment(read_annotation_rows(inputs.annotations), entries)
-        self.image_vectors = numpy.load(inspect(ArtifactSpec(
-            inputs.image_vectors, (entries.count, declared.dim), APPROVED_IMAGE_PAYLOAD_SHA256,
-        )).path, mmap_mode="r")
+        if with_vectors:
+            self.image_vectors = numpy.load(inspect(ArtifactSpec(
+                inputs.image_vectors, (entries.count, declared.dim), APPROVED_IMAGE_PAYLOAD_SHA256,
+            )).path, mmap_mode="r")
         self.explorer = ExplorerService(inputs.settings)
         self.records = {name: self.explorer.record(row)
                         for row, name in enumerate(entries.filenames())}
+        sizes = collections.Counter(record.split for record in self.records.values())
+        self.summary = (f"{sizes['train']:,} training, {sizes['validation']:,} validation and "
+                        f"{sizes['test']:,} test records. Each is in one split only, and the "
+                        f"image list and the report table agree on it")
+        if not with_vectors:
+            return
 
         self.table = read_table(inputs.annotations, (*self.text_columns, *self.fact_columns))
 
@@ -444,10 +471,6 @@ class FairVLMed:
                 "vectors_note": note,
             },
         )
-        sizes = collections.Counter(record.split for record in self.records.values())
-        self.summary = (f"{sizes['train']:,} training, {sizes['validation']:,} validation and "
-                        f"{sizes['test']:,} test records. Each is in one split only, and the "
-                        f"image list and the report table agree on it")
 
     def known(self, image: Path) -> str | None:
         """The image's name in the dataset, or ``None`` if it is not one of its images."""
@@ -467,6 +490,7 @@ class FairVLMed:
         if record.split != "test":
             raise WorkflowError(f"{image} is a {record.split} image; only test images are held out")
         label = self.explorer.adapter.read_label(record.path)
+        searched = searched and self.with_vectors
         return Case(
             name=name,
             image=self.picture(record),
@@ -477,7 +501,8 @@ class FairVLMed:
                 "image_file_sha256": sha256_file(record.path),
                 "dataset_label": None if label is None else dataclasses.asdict(label), **source,
             },
-            stored_vector=[float(x) for x in self.image_vectors[record.row]],
+            stored_vector=([float(x) for x in self.image_vectors[record.row]]
+                           if self.with_vectors else None),
             leave_out={found["record"]: f"{found['overlap']}: {found['reason']}"
                        for found in (self.text_overlaps(image) if searched else ())
                        if found["decision"] == EXCLUDED},
@@ -1246,6 +1271,8 @@ def show(record: dict[str, Any], path: Path) -> None:
     case, made = record["case"], record["generation"]
     show_evidence(case["name"], case["source"].get("image_file"), case["question"],
                   record["retrieval"])
+    if record["condition"] == NO_RAG:
+        print("Without retrieval: the model got the image and the question, and no reports")
     if record["status"] != "answered":
         print(f"NO ANSWER. {record['stage']} failed: {record['error']['message']}")
     else:
@@ -1262,7 +1289,9 @@ def show(record: dict[str, Any], path: Path) -> None:
         print(f"Time: model load {made['model_load_s']:.0f} s, answer {made['answer_s']:.0f} s"
               + (f", {speed:.1f} tokens/s" if speed else ""))
     m, card = record["memory_mib"], record["memory_mib"]["gpu"]
-    print(f"Memory MiB: retrieval {m['retrieval_process_peak']}, then model "
+    before = ("" if record["condition"] == NO_RAG else
+              f"retrieval {m['retrieval_process_peak']}, then ")
+    print(f"Memory MiB: {before}model "
           f"{m['model_server_peak']} and this program {m['workflow_process_peak']}, "
           f"lowest free RAM {m['ram_lowest_available']} of {m['ram_total']}, "
           + (f"GPU {m['gpu_used_peak']} of {card['total_mib']}" if card else "no GPU"))
@@ -1285,15 +1314,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         "runtime": {"file": str(inputs.server), "sha256": sha256_file(inputs.server),
                     "version": server_version(inputs.server)},
     }
-    data = DATASETS[inputs.spec.dataset_id](inputs)
+    data = DATASETS[inputs.spec.dataset_id](inputs, with_vectors=inputs.retrieval)
     cases = ([own_case(data, args.image, args.question)] if args.image is not None
              else data.default_cases())
     out_dir = RECORDS / utc_stamp()
     print(f"\n{data.label} {DISCLAIMER}\n")
     records = run_cases(
         cases,
-        load_encoder=encoder_loader(inputs),
-        index=data.index,
+        load_encoder=encoder_loader(inputs) if inputs.retrieval else None,
+        index=data.index if inputs.retrieval else None,
         server=medgemma.LlamaServer(
             inputs.server, inputs.model, inputs.projector, out_dir / "llama-server.log",
             identity=identity, cpu_only=args.cpu),
@@ -1301,6 +1330,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         label=data.label,
         environment={"code": _code_revision(None, repo_root=ROOT)},
         gamma=args.gamma,
+        condition=RAG if inputs.retrieval else NO_RAG,
+        spec=inputs.spec,
     )
     for record in records:
         show(record, out_dir / f"{record['case']['name']}.json")
@@ -1324,6 +1355,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dataset", choices=tuple(DATASETS))
     parser.add_argument("--image", type=Path, help="an image of the dataset, or a PNG or JPEG")
     parser.add_argument("--question")
+    parser.add_argument("--no-rag", action="store_true",
+                        help="for run: no retrieval and no reports, only the image and the "
+                             "question. --gamma, --rn50 and --report-vectors have no effect")
     parser.add_argument("--cpu", action="store_true", help="do not use the GPU")
     parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
     parser.add_argument("--project", type=Path, default=ROOT,
@@ -1346,6 +1380,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     faulthandler.enable()
     # Reasons go to the normal output: a saved or copied output must not lack them.
     try:
+        if args.no_rag and args.command != "run":
+            raise WorkflowError(f"--no-rag goes with run, not with {args.command}")
         return COMMANDS[args.command](args)
     except (M1Error, ExplorerError, ImageReadError, PngReadError, SettingsError,
             iu_embed.EmbedRefusal, config.ConfigError, OSError) as exc:

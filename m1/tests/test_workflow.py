@@ -8,25 +8,31 @@ uses the made-up annotation tree of ``test_iuxray_adapter`` and no real image.
 from __future__ import annotations
 
 import contextlib
+import csv
 import dataclasses
 import functools
 import hashlib
 import importlib.util
 import io
 import json
+import re
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+from app.settings import Settings
 from m1.dataset import FAIRVLMED, IU_XRAY, CompatibilityError
 from m1.embedding import rn50
 from m1.inference import answer_case as A
 from m1.inference import medgemma as M
+from m1.inference.harness import NO_RAG
 from m1.retrieval.adaptive import Policy, select
 from m1.retrieval.context_selection import select_context
 from m1.retrieval.numpy_backend import numpy_available
+from m1.tests.s4_fixtures import sha, write_npy
+from m1.tests.test_dataset_adapter import _record_npz
 from m1.tests.test_iuxray_adapter import _tree
 from tools import run_workflow as T
 from tools.s4_prepare_p1 import APPROVED_CHECKPOINT_SHA256
@@ -270,6 +276,82 @@ def test_an_empty_question_is_refused_by_the_harness() -> None:
     assert not server.started  # loading the model takes minutes
 
 
+# ------------------------------------------------------- the control: no retrieval
+class _Untouchable:
+    """Stands where a run without retrieval must not go: any use of it is an error."""
+
+    def __getattribute__(self, name):
+        raise AssertionError(f"used without retrieval: {name}")
+
+    def __call__(self, *args, **kwargs):
+        raise AssertionError("called without retrieval")
+
+
+def _run_without_rag(server, question="Is there <image> glaucoma?"):
+    case = A.Case("case", _Image(), question, "fundus image",
+                  source={"published_answer": "SECRET-ANSWER"})
+    nowhere = _Untouchable()
+    with (tempfile.TemporaryDirectory() as folder,
+          _stand_ins(A, ProcessPoolExecutor=nowhere, retrieve=nowhere, search_auto=nowhere)):
+        (record,) = A.run_cases(
+            [case], load_encoder=nowhere, index=nowhere, server=server, out_dir=Path(folder),
+            label="A made-up test.", environment={}, say=lambda *_: None,
+            condition=NO_RAG, spec=FAIRVLMED)
+        saved = json.loads((Path(folder) / "case.json").read_text(encoding="utf-8"))
+    assert saved == json.loads(json.dumps(record))
+    return saved
+
+
+def test_without_rag_the_request_has_no_evidence_and_the_prompt_no_report() -> None:
+    case = A.Case("case", _Image(), "Is there <image> glaucoma?", "fundus image")
+    request = A.build_request(case, None, NO_RAG)
+    assert (request.condition, request.packet) == ("no_rag", None)
+    # Neither condition can slip into the other: the harness refuses both mix-ups.
+    index = _index(_spec())
+    found = A.retrieve(case.for_search(), _Encoder(index.vectors), index)
+    _raises(A.InferenceError, lambda: A.build_request(case, found, NO_RAG),
+            match="must not carry evidence")
+    _raises(A.InferenceError, lambda: A.build_request(case, None),
+            match="without an evidence packet")
+
+    prompt = A.build_prompt(request, case.image_kind)
+    assert "with a fundus image and" in prompt and "\nQuestion: Is there glaucoma?\n" in prompt
+    assert "only on what is visible" in prompt and "cannot establish the answer" in prompt
+    form = [p.partition("Reply in exactly this form:\n")[2].splitlines()
+            for p in (prompt, A.build_prompt(A.build_request(case, found), case.image_kind))]
+    assert form[0][:2] == form[1][:2] and len(form[0]) == len(form[1]) == 3
+    assert form[0][2] == "Evidence: No reference reports were supplied."
+    # That sentence is the only word about reports. Nothing points to evidence or a citation.
+    rest = prompt.removesuffix(form[0][2])
+    assert not re.search(r"report|reference|retriev|evidence|patient|R\d", rest, re.I), rest
+
+
+def test_without_rag_no_encoder_index_or_search_is_used() -> None:
+    server = _Server("Answer: Cannot be determined.\nImage: Dark.\nEvidence: As [R1] says.")
+    record = _run_without_rag(server)
+    assert (record["condition"], record["status"], record["stage"]) == (NO_RAG, "answered", "done")
+    assert record["retrieval"] is None and record["memory_mib"]["retrieval_process_peak"] is None
+    assert record["dataset"]["dataset_id"] == "fairvlmed"
+    assert record["generation"]["direct_answer"] == "Cannot be determined."
+    assert server.prompts == [record["generation"]["prompt"]] == [A.IMAGE_ONLY_PROMPT.format(
+        image_kind="fundus image", question="Is there glaucoma?")]
+    assert "SECRET" not in server.prompts[0]
+    # A citation can only be made up here, so it is listed as such.
+    assert record["generation"]["cited_reports"] == {}
+    assert record["generation"]["citations_to_missing_reports"] == ["R1"]
+    assert _run(server=_Server())["condition"] == "rag"
+
+
+def test_without_rag_failures_are_recorded_as_with_it() -> None:
+    server = _Server()
+    record = _run_without_rag(server, question=" <image> ")
+    assert (record["status"], record["stage"]) == ("failed", "generation")
+    assert "empty question" in record["error"]["message"] and not server.started
+    record = _run_without_rag(_Server(broken=True))
+    assert (record["status"], record["generation"]) == ("failed", None)
+    assert "did not load" in record["error"]["message"]
+
+
 def test_only_the_declared_encoder_is_accepted() -> None:
     assert rn50.CHECKPOINT_SHA256 == APPROVED_CHECKPOINT_SHA256
     assert FAIRVLMED.embedding.model_id == IU_XRAY.embedding.model_id == rn50.MODEL_ID
@@ -307,6 +389,103 @@ def test_only_fairvlmed_test_images_are_held_out() -> None:
             match="only test images")
     _raises(T.WorkflowError, lambda: data.held_out_case("n", "data_09999.npz", "q", {}),
             match="not in the FairVLMed image list")
+
+
+def _tool(*argv) -> tuple[int, str]:
+    """Runs the tool in this process; returns its exit code and output."""
+    out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    with contextlib.redirect_stdout(out):
+        code = T.main(argv)
+    out.flush()
+    return code, out.buffer.getvalue().decode("utf-8")
+
+
+def _pinned(path: Path, content: str) -> M.PinnedFile:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content.encode())  # as bytes: Windows must not add \r
+    return M.PinnedFile(path.name, "", path.stat().st_size, sha(path))
+
+
+@contextlib.contextmanager
+def _small_fairvlmed(root: Path, server):
+    """Four made-up records with all that a run without retrieval needs, and an image vector
+    file that does not fit them. The stand-ins make them the approved ones."""
+    data, nowhere = root / "data", _Untouchable()
+    pictures = {1: "08003", 1804: "08872"}
+    splits = {"00001": "train", "07001": "validation", **dict.fromkeys(pictures.values(), "test")}
+    (data / "annotations").mkdir(parents=True)
+    with open(data / "annotations" / "data_summary.csv", "w", newline="") as handle:
+        csv.writer(handle).writerows([("filename", "use", "note", "gpt4_summary"), *(
+            (f"data_{n}.npz", split, "SECRET note", "SECRET report")
+            for n, split in splits.items())])
+    records = _pinned(data / "records.json", json.dumps([
+        {"filename": f"data_{n}.npz", "split": split, "path": f"data_{n}.npz"}
+        for n, split in splits.items()]))
+    for n in pictures.values():
+        _record_npz(data / f"data_{n}.npz", image=True)
+    write_npy(data / "embeddings.npy", [[1.0]] * 3)
+    questions = _pinned(
+        root / "vendor/upstream/data/test/vqa" / T.QUESTIONS.name, "".join(json.dumps({
+            "question_id": number, "question": "Is there glaucoma?\n<image>",
+            "answer": "SECRET answer", "image": f"slo_fundus_{n}.jpg", "report": "SECRET report",
+        }) + "\n" for number, n in pictures.items()))
+    models = {name: _pinned(root / M.MODEL_DIR / f"{name}.gguf", name)
+              for name in ("MODEL_FILE", "PROJECTOR_FILE")}
+    _pinned(root / "llama-server", "program")
+    settings = Settings(dataset_root=str(data), records_path=str(data / "records.json"),
+                        embeddings_path=str(data / "embeddings.npy"))
+    picture = {} if importlib.util.find_spec("PIL") else {"picture": lambda self, record: _Image()}
+    with (_stand_ins(T, load_settings=lambda: settings, RECORDS=root / "runs", QUESTIONS=questions,
+                     APPROVED_RECORDS_SHA256=records.sha256, server_version=lambda path: "made up",
+                     encoder_loader=nowhere, read_table=nowhere, read_train_texts=nowhere,
+                     report_vectors_sha256=nowhere, ReportIndex=nowhere, search_auto=nowhere),
+          _stand_ins(M, LlamaServer=lambda *args, **kwargs: server, **models),
+          _stand_ins(T.FairVLMed, **picture)):
+        yield functools.partial(_tool, "run", "--project", str(root), "--models", str(root),
+                                "--server", str(root / "llama-server"))
+
+
+def test_the_tool_answers_both_questions_without_any_retrieval_file() -> None:
+    server = _Server("Answer: No.\nImage: Round.\nEvidence: No reference reports were supplied.")
+    server.memory = M.MemoryWatch()
+    with (tempfile.TemporaryDirectory() as name, _small_fairvlmed(Path(name), server) as run):
+        code, output = run("--no-rag")
+        assert code == 0 and "2 of 2 questions answered" in output, output
+        files = sorted((Path(name) / "runs").rglob("*.json"))
+        assert [path.name for path in files] == ["question-1.json", "question-1804.json"]
+        for path, prompt, picture in zip(files, server.prompts, ("data_08003", "data_08872")):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            assert (record["condition"], record["retrieval"]) == (NO_RAG, None)
+            assert record["case"]["source"]["image_file"].endswith(f"{picture}.npz")
+            assert record["case"]["source"]["split"] == "test"
+            assert record["generation"]["prompt"] == prompt and "SECRET" not in prompt
+            assert not re.search("SECRET (note|report)", json.dumps(record))
+        # Neither looked for nor named: the encoder, its code, the vectors.
+        assert not re.search("MISSING|RN50|OpenCLIP|vectors|retrieval [^:]*None", output), output
+        assert output.count("Without retrieval: the model got the image and the question") == 2
+
+        # With retrieval, the same files are still refused.
+        code, output = run("--rn50", str(Path(name) / "none"))
+        assert code == 2 and "STOPPED: missing: report vectors, RN50 weights" in output, output
+        # The image list and the table are checked without retrieval, too.
+        with _stand_ins(T, APPROVED_RECORDS_SHA256="0" * 64):
+            code, output = run("--no-rag")
+            assert code == 2 and "not the approved image list" in output, output
+        table = Path(name) / "data" / "annotations" / "data_summary.csv"
+        table.write_text(table.read_text().replace("data_00001.npz,train", "data_00001.npz,test"))
+        code, output = run("--no-rag")
+        assert code == 2 and "neither source is allowed to win silently" in output, output
+        assert len(server.prompts) == 2
+
+
+def test_no_rag_is_refused_where_it_does_not_work() -> None:
+    for argv, reason in ((("run", "--dataset", "iu-xray"), "works with fairvlmed only"),
+                         (("check",), "goes with run, not with check"),
+                         (("index", "--dataset", "iu-xray"), "goes with run, not with index"),
+                         (("download",), "goes with run, not with download")):
+        code, output = _tool(*argv, "--no-rag")
+        assert code == 2 and f"STOPPED: --no-rag {reason}" in output, output
+        assert "found" not in output and "MISSING" not in output  # before any file is looked for
 
 
 # ----------------------------------------------------- overlap with the training data

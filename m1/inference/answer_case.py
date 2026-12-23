@@ -13,6 +13,9 @@ Every run writes a record, including a failed one. Two checks guard the evidence
 The search gets a :class:`SearchInput`: the image and the reports to leave out. It never
 gets the question, the published answer or anything else known about the patient.
 
+The control condition, ``no_rag``, is MedGemma with the image and the question alone. The
+first line above does not run at all: no encoder, no search, no reports.
+
 Nothing here knows a dataset by name. Metric, search depth and vector size come from the
 index's :class:`DatasetSpec`; the wording for its images comes from the caller.
 """
@@ -36,7 +39,13 @@ from m1 import config
 from m1.dataset import DatasetSpec, describe_binding, require_compatible
 from m1.embedding.rn50 import MIN_AGREEMENT, agreement
 from m1.inference import medgemma
-from m1.inference.harness import RAG, EvidencePacket, InferenceError, InferenceRequest
+from m1.inference.harness import (
+    NO_RAG,
+    RAG,
+    EvidencePacket,
+    InferenceError,
+    InferenceRequest,
+)
 from m1.inference.telemetry import gpu, process_peak_mib, ram_mib
 from m1.retrieval.context_selection import DEFAULT_GAMMA, RULE, select_context
 from m1.retrieval.numpy_backend import numpy_available, search_auto
@@ -64,6 +73,21 @@ Reply in exactly this form:
 Answer: the direct answer. For a yes/no question write Yes, No or Cannot be determined.
 Image: one or two sentences on what in the image supports the answer.
 Evidence: one or two sentences on which reports agree or disagree, cited like [R1]."""
+
+#: The prompt of the control condition. Its reply form is that of PROMPT, line for line; the
+#: last line is a fixed sentence, and the only place that speaks of reports.
+IMAGE_ONLY_PROMPT = """\
+You are provided with a {image_kind} and an image-related question.
+
+Please answer the question based only on what is visible in the image. Do not state findings \
+that cannot be seen in it. If the image alone cannot establish the answer, say so.
+
+Question: {question}
+
+Reply in exactly this form:
+Answer: the direct answer. For a yes/no question write Yes, No or Cannot be determined.
+Image: one or two sentences on what in the image supports the answer.
+Evidence: No reference reports were supplied."""
 
 
 class WorkflowError(InferenceError):
@@ -158,14 +182,20 @@ def evidence_packet(name: str, retrieval: Mapping[str, Any]) -> EvidencePacket:
     )
 
 
-def build_request(case: Case, retrieval: Mapping[str, Any]) -> InferenceRequest:
-    """The harness's request; it refuses an empty question and mismatched evidence."""
+def build_request(
+    case: Case, retrieval: Mapping[str, Any] | None, condition: str = RAG
+) -> InferenceRequest:
+    """The harness's request; it refuses an empty question, mismatched evidence, RAG without
+    evidence and ``no_rag`` with it."""
     return InferenceRequest(
         request_id=case.name, query_id=case.name, question=plain(case.question),
-        condition=RAG, packet=evidence_packet(case.name, retrieval))
+        condition=condition,
+        packet=None if retrieval is None else evidence_packet(case.name, retrieval))
 
 
 def build_prompt(request: InferenceRequest, image_kind: str) -> str:
+    if request.condition == NO_RAG:
+        return IMAGE_ONLY_PROMPT.format(image_kind=image_kind, question=request.question)
     texts = request.packet.texts if request.packet else ()
     return PROMPT.format(
         image_kind=image_kind, n=len(texts), question=request.question,
@@ -280,10 +310,11 @@ def _retrieve_all(
 
 
 def generate(
-    case: Case, retrieval: Mapping[str, Any], server: medgemma.LlamaServer
+    case: Case, retrieval: Mapping[str, Any] | None, server: medgemma.LlamaServer,
+    condition: str = RAG,
 ) -> dict[str, Any]:
     """Ask the model, and list which of the given reports its answer cites."""
-    request = build_request(case, retrieval)
+    request = build_request(case, retrieval, condition)
     ids = request.packet.document_ids if request.packet else ()
     prompt = build_prompt(request, case.image_kind)
     clock = time.perf_counter()
@@ -307,15 +338,17 @@ def generate(
 
 
 def new_record(
-    case: Case, spec: DatasetSpec, label: str, environment: Mapping[str, Any]
+    case: Case, spec: DatasetSpec, label: str, environment: Mapping[str, Any],
+    condition: str = RAG,
 ) -> dict[str, Any]:
     png = png_bytes(case.image)
     return {
         "schema": SCHEMA,
         "label": f"{label} {DISCLAIMER}",
         "dataset": describe_binding(spec),
+        "condition": condition,
         "status": "failed",         # until an answer is in the record
-        "stage": "retrieval",
+        "stage": "retrieval" if condition == RAG else "generation",
         "error": None,
         "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "case": {
@@ -337,14 +370,16 @@ def new_record(
 def run_cases(
     cases: Sequence[Case],
     *,
-    load_encoder: Callable[[], Any],
-    index: ReportIndex,
+    load_encoder: Callable[[], Any] | None,
+    index: ReportIndex | None,
     server: Any,
     out_dir: Path,
     label: str,
     environment: Mapping[str, Any],
     gamma: float = DEFAULT_GAMMA,
     say: Any = print,
+    condition: str = RAG,
+    spec: DatasetSpec | None = None,
 ) -> list[dict[str, Any]]:
     """Answer every case and write ``<out_dir>/<case>.json`` for each, failed or not.
 
@@ -352,10 +387,14 @@ def run_cases(
     Retrieval runs first, in a process of its own: when that ends, all of torch's memory
     is free for the model. ``load_encoder`` must therefore be picklable. ``label`` says in
     every record what this dataset's results stand for.
+
+    With ``condition`` ``no_rag`` there is no retrieval: ``load_encoder``, ``index`` and
+    ``gamma`` are not used, and ``spec`` names the dataset, which is otherwise the index's.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    records = [new_record(case, index.spec, label, environment) for case in cases]
+    spec = index.spec if condition == RAG else spec
+    records = [new_record(case, spec, label, environment, condition) for case in cases]
     ram_before, gpu_before = ram_mib(), gpu()
 
     def save(record: dict[str, Any]) -> None:
@@ -367,21 +406,25 @@ def run_cases(
         say(f"FAILED  {record['case']['name']} during {record['stage']}: {error['message']}")
 
     # Every failure belongs in the record, so the handlers below catch all of them.
-    say("Encoding the images and searching the reports")
     retrieval_peak = None
-    try:
-        with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as pool:
-            results, retrieval_peak = pool.submit(
-                _retrieve_all, [case.for_search() for case in cases], load_encoder, index,
-                gamma).result()
-    except Exception as exc:  # noqa: BLE001 - the encoder did not load, or its process died
-        results = [{"error": _error(exc)}] * len(cases)
+    if condition == RAG:
+        say("Encoding the images and searching the reports")
+        try:
+            with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as pool:
+                results, retrieval_peak = pool.submit(
+                    _retrieve_all, [case.for_search() for case in cases], load_encoder, index,
+                    gamma).result()
+        except Exception as exc:  # noqa: BLE001 - the encoder did not load, or its process died
+            results = [{"error": _error(exc)}] * len(cases)
+    else:
+        say("No retrieval: the model gets the image and the question, and no reports")
+        results = [{"found": None}] * len(cases)
     for case, record, result in zip(cases, records, results):
         error = result.get("error")
         if error is None:
             record["retrieval"] = result["found"]
             try:
-                build_request(case, result["found"])  # refuses before the model is loaded
+                build_request(case, result["found"], condition)  # refuses before the model loads
             except InferenceError as exc:
                 error = _error(exc)
         if error is None:
@@ -397,7 +440,8 @@ def run_cases(
                 for case, record in ready:
                     say(f"Answering {case.name}")
                     try:
-                        record["generation"] = generate(case, record["retrieval"], server)
+                        record["generation"] = generate(
+                            case, record["retrieval"], server, condition)
                         record["status"], record["stage"] = "answered", "done"
                         save(record)  # an interrupted run keeps the answers it has
                     except Exception as exc:  # noqa: BLE001
