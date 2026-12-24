@@ -29,7 +29,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from m1.multidomain.images import SAME_PICTURE, ImageError, load_image, outline
 from m1.multidomain.schema import MultiDomainError
@@ -84,21 +84,38 @@ class FingerprintStore:
 
     The key also names the fingerprint version and the libraries that made it, so an update
     computes new values instead of mixing old and new. A damaged row counts as missing.
+
+    With ``read_only`` the file is never written, nor created. Fingerprints that it lacks are
+    computed into a temporary table on disk, which SQLite deletes on closing.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
         import numpy
         import PIL
 
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not read_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._made_by = f"{FINGERPRINT} numpy-{numpy.__version__} pillow-{PIL.__version__}"
-        self._db = sqlite3.connect(self.path, timeout=60)
+        self._write_to, self._tables = "fingerprints", ["fingerprints"]
+        columns = ("(key TEXT PRIMARY KEY, digest BLOB NOT NULL, waves BLOB NOT NULL) "
+                   "WITHOUT ROWID")
+        if read_only and self.path.is_file():
+            self._db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True,
+                                       timeout=60)
+            self._write_to, self._tables = "temp.computed", ["temp.computed", "fingerprints"]
+        else:                                          # "" is a temporary database on disk
+            self._db = sqlite3.connect("" if read_only else self.path, timeout=60)
         try:
-            self._db.execute("CREATE TABLE IF NOT EXISTS fingerprints (key TEXT PRIMARY KEY, "
-                             "digest BLOB NOT NULL, waves BLOB NOT NULL) WITHOUT ROWID")
+            if len(self._tables) == 2:
+                self._db.execute("SELECT key, digest, waves FROM fingerprints LIMIT 1")
+                self._db.execute("PRAGMA temp_store = FILE")
+            self._db.execute(f"CREATE TABLE IF NOT EXISTS {self._write_to} {columns}")
         except sqlite3.DatabaseError as exc:
             self._db.close()
+            if read_only:
+                raise MultiDomainError(
+                    f"{self.path} cannot be read ({exc}); it was not changed") from None
             raise MultiDomainError(
                 f"{self.path} is not a usable fingerprint store ({exc}). It only saves time: "
                 "move it away and it is made again") from None
@@ -121,16 +138,17 @@ class FingerprintStore:
     def get(self, key: str) -> Any | None:
         import numpy
 
-        row = self._db.execute("SELECT digest, waves FROM fingerprints WHERE key = ?",
-                               (key,)).fetchone()
-        if row is None or hashlib.sha256(row[1]).digest() != row[0] \
-                or len(row[1]) != len(_band()[0]) * 8:
-            return None
-        return numpy.frombuffer(row[1], numpy.complex64)
+        for table in self._tables:
+            row = self._db.execute(f"SELECT digest, waves FROM {table} WHERE key = ?",
+                                   (key,)).fetchone()
+            if row is not None and hashlib.sha256(row[1]).digest() == row[0] \
+                    and len(row[1]) == len(_band()[0]) * 8:
+                return numpy.frombuffer(row[1], numpy.complex64)
+        return None
 
     def put(self, key: str, packed: Any) -> None:
         waves = packed.tobytes()
-        self._db.execute("INSERT OR REPLACE INTO fingerprints VALUES (?, ?, ?)",
+        self._db.execute(f"INSERT OR REPLACE INTO {self._write_to} VALUES (?, ?, ?)",
                          (key, hashlib.sha256(waves).digest(), waves))
         if self.made % 256 == 0:                       # an interrupted run keeps its work
             self._db.commit()
@@ -336,13 +354,14 @@ def _tiles(count: int, block: int) -> Iterator[tuple[slice, slice]]:
 def find_duplicates(
     names: Sequence[str], prints: Any, *, same_from: float = SAME_PICTURE,
     sources: Sequence[str] | None = None, workers: int | None = None, block: int = _BLOCK,
-    say: Callable[[str], None] | None = None,
+    say: Callable[[str], None] | None = None, digits: int | None = 4,
 ) -> tuple[list[Pair], dict[str, Any]]:
     """Every pair with likeness ``same_from`` or more, and what the search did.
 
     ``prints[a:b]`` must give packed outlines in the order of ``names``. The pairs are those
     of ``near_duplicates``, in its order. With ``sources``, one per image, only pairs from
-    different sources are compared.
+    different sources are compared. Scores are rounded as in the reference unless ``digits``
+    is None; rounding comes after the decision and changes no pair.
     """
     import numpy
 
@@ -408,7 +427,8 @@ def find_duplicates(
                 stats["after_row_test"] += ran
                 for k in numpy.nonzero(scores >= same_from)[0]:
                     pair = sorted((names[across.start + i[at + k]], names[along.start + j[at + k]]))
-                    found.append((*pair, round(float(scores[k]), 4)))
+                    score = float(scores[k])
+                    found.append((*pair, score if digits is None else round(score, digits)))
             if say and total > 1_000_000 and seen * 10 // total > reported:
                 reported = seen * 10 // total
                 say(f"  duplicate check: {seen / total:.0%} of {total:,} pairs")
@@ -472,36 +492,49 @@ def across_datasets(
 
 
 # --------------------------------------------------------------------- benchmark
-def largest_group(pairs: Sequence[Pair]) -> int:
-    """Size of the largest group that the pairs connect, directly or through others."""
-    group: dict[str, list[str]] = {}
+def connected(names: Iterable[str], pairs: Iterable[Pair]) -> list[list[str]]:
+    """The groups that the pairs connect, directly or through others.
+
+    Names without a pair are groups of one. Largest first, then by first name; names sorted.
+    """
+    group: dict[str, list[str]] = {name: [name] for name in names}
     for one, other, _ in pairs:
         a, b = group.setdefault(one, [one]), group.setdefault(other, [other])
         if a is not b:
             a, b = sorted((a, b), key=len, reverse=True)
             a += b
             group.update(dict.fromkeys(b, a))
-    return max(map(len, group.values()), default=1)
+    groups = {id(members): members for members in group.values()}
+    return sorted(map(sorted, groups.values()), key=lambda g: (-len(g), g))
+
+
+def largest_group(pairs: Sequence[Pair]) -> int:
+    """Size of the largest group that the pairs connect."""
+    return max(map(len, connected((), pairs)), default=1)
 
 
 def compare_methods(
     rows: Sequence[Mapping[str, Any]], root: Path, store: FingerprintStore,
     sizes: Sequence[int], *, reference_up_to: int, say: Callable[[str], None] = print,
+    keep: Callable[[dict[str, str], list[Pair]], Any] | None = None,
 ) -> dict[str, Any]:
     """Both searches on growing samples: time, memory, candidates and disagreement.
 
     Memory is what NumPy and Python allocate during the search, without the libraries' own.
+    ``keep`` receives each sample's image checksums and pairs with unrounded scores; what it
+    returns is stored as ``diagnostics``.
     """
     import time
     import tracemalloc
 
     from m1.multidomain.images import image_checksum, near_duplicates
 
-    clock, keys, unreadable = time.perf_counter(), {}, 0
+    clock, keys, checksums, unreadable = time.perf_counter(), {}, {}, 0
     for row in rows:
         try:
-            keys[row["source_id"]] = store.of(root, row["image_path"],
-                                              image_checksum(root, row["image_path"]))
+            checksum = image_checksum(root, row["image_path"])
+            keys[row["source_id"]] = store.of(root, row["image_path"], checksum)
+            checksums[row["source_id"]] = checksum
         except ImageError:
             unreadable += 1
     out: dict[str, Any] = {
@@ -525,7 +558,8 @@ def compare_methods(
             continue
         names = sorted(list(keys)[:size])
         prints = StoredFingerprints(store, [keys[n] for n in names])
-        (pairs, stats), spent = measured(lambda: find_duplicates(names, prints))
+        (exact, stats), spent = measured(lambda: find_duplicates(names, prints, digits=None))
+        pairs = [(one, other, round(score, 4)) for one, other, score in exact]
         entry = {**stats, **spent, "share_correlated": stats["after_row_test"] / stats["pairs"],
                  "largest_group": largest_group(pairs), "reference": None}
         if size <= reference_up_to:
@@ -541,4 +575,6 @@ def compare_methods(
             + (f"; reference {entry['reference']['seconds']} s, "
                f"{entry['reference']['missed']} missed, {entry['reference']['invented']} invented"
                if entry["reference"] else ""))
+        if keep:
+            entry["diagnostics"] = keep({n: checksums[n] for n in names}, exact)
     return out

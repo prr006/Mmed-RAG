@@ -32,6 +32,7 @@ from m1.inference.telemetry import gpu, process_peak_mib, ram_mib
 from m1.multidomain import evaluate, identify, preference, retrieve
 from m1.multidomain.acquire import SOURCES, in_turn
 from m1.multidomain.adapters import ADAPTERS, build as build_adapter
+from m1.multidomain.duplicate_report import write_report
 from m1.multidomain.duplicates import METHOD, FingerprintStore, across_datasets, compare_methods
 from m1.multidomain.embed import embed, load_embeddings
 from m1.multidomain.encoders import (
@@ -138,8 +139,9 @@ class Project:
         raise MultiDomainError("no free run folder")
 
     # ------------------------------------------------------------------ stages
-    def fingerprints(self) -> FingerprintStore:
-        return FingerprintStore(self.home / "fingerprints" / "outlines.sqlite")
+    def fingerprints(self, *, read_only: bool = False) -> FingerprintStore:
+        return FingerprintStore(self.home / "fingerprints" / "outlines.sqlite",
+                                read_only=read_only)
 
     def _adapter(self, dataset: str) -> Any:
         if dataset not in self.config.datasets:
@@ -184,14 +186,35 @@ class Project:
         return report
 
     def benchmark_duplicates(self, dataset: str, sizes: Sequence[int], *, seed: int,
-                             reference_up_to: int) -> dict[str, Any]:
-        """Fast search against the reference on a dataset's own images; prepares nothing."""
+                             reference_up_to: int, diagnostics: bool = False,
+                             largest: int = 10) -> dict[str, Any]:
+        """Fast search against the reference on a dataset's own images; prepares nothing.
+
+        ``diagnostics`` also saves every pair and group, and only reads the fingerprint store.
+        """
+        if largest < 0:
+            raise ValueError("largest must not be negative")
         adapter, root = self._adapter(dataset), self.root(dataset)
         rows = select_rows(list(adapter.rows(root)), max(sizes), seed, None)
-        with self.fingerprints() as store:
+        folder = self.run_dir("duplicates") if diagnostics else None
+        row_of = {row["source_id"]: row for row in rows}
+
+        def save(checksums: Mapping[str, str], pairs: Sequence[Any]) -> dict[str, Any]:
+            place = f"components-{len(checksums)}"
+            report = write_report(folder / place, dataset, {
+                n: {"image_path": row_of[n]["image_path"], "split": row_of[n].get("split"),
+                    "image_checksum": c} for n, c in checksums.items()}, pairs, largest=largest)
+            for c in report["largest_components"]:
+                self.say(f"  {c['component_id']}: {c['size']:,} images {c['splits']}, "
+                         f"{c['pairs']:,} pairs, likeness {c['likeness']['min']:.4f} to "
+                         f"{c['likeness']['max']:.4f}, median {c['likeness']['median']:.4f}")
+            return {"folder": place, **{k: report[k] for k in (
+                "pairs", "components", "components_of_two_or_more", "isolated_images", "files")}}
+
+        with self.fingerprints(read_only=diagnostics) as store:
             result = compare_methods(rows, root, store, sizes, reference_up_to=reference_up_to,
-                                     say=self.say)
-        folder = self.run_dir("duplicates")
+                                     say=self.say, keep=save if diagnostics else None)
+        folder = folder or self.run_dir("duplicates")
         result = {"schema": "mmed.duplicate_benchmark/1", "dataset": dataset, "seed": seed,
                   "same_from": SAME_PICTURE, **result, "environment": self.environment(),
                   "created": utc_now()}

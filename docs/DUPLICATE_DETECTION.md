@@ -109,16 +109,74 @@ Groups join through common members, so they grow with the sample:
 This errs on the safe side for leakage, but it costs data: where a dataset has published splits,
 every training record in a group with a test record is set aside.
 
-FairVLMed uses laser scans, which should not have that border, so it may behave better. This has not been
-measured. A 500-record preflight that keeps 406 records is a reason to look first. The check below
-prepares nothing:
+**FairVLMed** forms a large group too. Reported from the laptop (these files are not in the sandbox):
+
+| FairVLMed images | 500 | 2,000 | 9,000 |
+|---|---|---|---|
+| Pairs at 0.4 or more | 662 | 8,603 | 145,334 |
+| Largest group | not reported | 514 | 2,676 |
+| Checked against the reference | same result | no | no |
+
+Whether that group is wrong is **open**. Its size alone does not show it, and what happened on
+ODIR-5K does not prove it for laser scans. The next section saves the pairs needed to find out. The
+threshold is unchanged.
+
+## Looking into the groups
+
+`--diagnostics` saves every pair and every group behind the numbers of `benchmark-duplicates`:
 
 ```powershell
-& $py tools\mmed.py benchmark-duplicates fairvlmed --sizes 500 2000 9000 --reference-up-to 500
+& $py tools\mmed.py benchmark-duplicates fairvlmed --sizes 13334 --reference-up-to 0 --diagnostics
 ```
 
-Look at the number of pairs and the largest group. If the group grows like the one above, the
-threshold or the outline needs a decision of its own. It was deliberately not changed here.
+`13334` stands for all 9,000 images: a sample is filled with 85% training and 15% test records, so
+`9000` stops at 8,350. Run each size by itself; with several sizes the small samples hold mostly test
+records. `--largest 20` describes 20 groups in full instead of 10.
+
+It only reads the fingerprint store: the file is opened read-only, and a fingerprint that is missing
+is computed into a temporary table. Prepared datasets are not opened. Each run writes to a new
+folder, `<home>\runs\<time>-duplicates\components-<images>\`:
+
+| File | Holds |
+|---|---|
+| `pairs.jsonl` | one line per pair: `image_a`, `image_b`, `likeness`, `split_a`, `split_b`, `identical_files`, `component_id` |
+| `images.jsonl` | one line per searched image, tied or not: `source_id`, `record_id`, `file`, `npz_member`, `split`, `image_checksum`, `ties`, `component_id`, `component_size` |
+| `components.json` | totals, all group sizes, the largest groups in full, and the SHA-256 of the two other files |
+
+For each of the largest groups, `components.json` gives:
+
+- `size`, `members` (file, source id, split, number of ties) and `splits`;
+- `pairs`, `possible_pairs` and `pairs_by_split`. Few of the possible pairs means that the group hangs
+  together through chains: most members were never tied to each other directly;
+- `likeness`: smallest, largest, mean, percentiles and a histogram in steps of 0.05;
+- `highest_pairs` and `lowest_pairs`, five each. Look at these pictures first. In a small group the two
+  lists overlap;
+- `identical_file_pairs`: pairs whose files are byte for byte the same.
+
+Details that matter when reading them:
+
+- `likeness` is the score as computed, not rounded. The split manifests keep four decimals, as before.
+- A `component_id` is made from the dataset's name and the sorted member ids. It stays the same in
+  any order and in any larger sample as long as the members are the same, and changes when one is
+  added or removed.
+- `split` is the published one: `train`, `val` or `test`, or `unpublished`. For FairVLMed `val` is
+  always 0, because its validation split is reserved and never searched.
+- An image that cannot be read is in none of the files; `summary.json` counts them as `unreadable`.
+- The three files hold no time and no folder of the computer. The same images on the same machine
+  with the same library versions give the same bytes. Another processor may change a last digit.
+
+**Time and memory.** The search takes as long as the same benchmark without `--diagnostics`; it runs
+twice, the second time to measure memory. Writing the files comes on top. Rehearsed with the whole
+command, stored fingerprints and 2 processor cores:
+
+| | Whole command | One search | Search memory | Writing the files | `pairs.jsonl` |
+|---|---|---|---|---|---|
+| 9,000 skin photos, 460 pairs | 4.6 min | 2.2 min | 158 MB | 0.1 s | 0.1 MB |
+| 8,000 retina photos, 611,042 pairs | 20 min | 9.5 min | 209 MB | 7 s | 113 MB |
+
+For FairVLMed's 145,334 pairs that suggests a few seconds and about 30 MB for the files. The whole
+process stayed below about 620 MB, a part of which was the rehearsal's own data. Fingerprints are read in blocks
+of 1,024 and no score matrix of the whole collection exists; the list of pairs is in memory.
 
 ## Using it for all datasets
 
@@ -157,8 +215,9 @@ threshold or the outline needs a decision of its own. It was deliberately not ch
   article numbers stay necessary; where a dataset has none (FairVLMed has no patient number), this
   remains a gap.
 - A few pairs are ties by chance, also between domains: 9 of 72 million skin-retina pairs.
-- FairVLMed, IU-Xray and PMC-OA have not been run. `benchmark-duplicates` repeats the comparison on
-  your own images and returns an error code if the results differ.
+- On FairVLMed the result was compared with the reference for 500 images only (reported from the
+  laptop). IU-Xray and PMC-OA have not been run. `benchmark-duplicates` repeats the comparison on your
+  own images and returns an error code if the results differ.
 
 ## Larger collections
 
@@ -167,7 +226,7 @@ the two cores used here, depending on the images. 100,000 images would take many
 matrix products would run well on a GPU, but that is not implemented. If the threshold is ever
 raised, the search gets faster, because the tests then discard more.
 
-Tests: `m1/tests/test_duplicates.py`. They include pairs built to lie exactly on the threshold, a
+Tests: `m1/tests/test_duplicates.py` and `test_duplicate_report.py`. They include pairs built to lie exactly on the threshold, a
 second derivation of the lag floor, and splits that must match the reference's byte for byte.
 
 Test images: ODIR-5K from `github.com/saurabhr120/VisionCare` at `72cd36c` (no licence stated there)

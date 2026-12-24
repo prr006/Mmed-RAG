@@ -212,14 +212,15 @@ and manifest checksums.
   text is skipped in search, but such reports make text measures easier.
 - IU-Xray's patient number is inferred from the report number; FairVLMed and HAM10000 have none.
 - The near-duplicate threshold (0.4) was set on small samples. On other retina photos it ties many
-  different patients, which can set aside many records. Check FairVLMed before preparing all of it:
+  different patients, which can set aside many records. FairVLMed also forms one large group, not yet
+  looked at. Check it before preparing all records:
   [DUPLICATE_DETECTION.md](DUPLICATE_DETECTION.md#read-this-before-preparing-fairvlmed).
 - PMC-OA figures are chosen by words in the caption, so some will not be histology.
 - The minimum scores are strict for some directions; `index` saves them in `retrievers\<encoder>\min_scores.json`.
 
 ## Tests
 
-`python tools/m1_verify.py` runs all 802 tests. Of these, 53 (`m1/tests/test_multidomain.py`
-and `test_duplicates.py`) cover this pipeline. Tests that need NumPy, Pillow, FAISS or FastAPI print `NOT RUN` when a
+`python tools/m1_verify.py` runs all 809 tests. Of these, 60 (`m1/tests/test_multidomain.py`,
+`test_duplicates.py` and `test_duplicate_report.py`) cover this pipeline. Tests that need NumPy, Pillow, FAISS or FastAPI print `NOT RUN` when a
 package is missing. The encoder in them reads colours and the language model is a fake server, so
 passing tests say nothing about answer quality.

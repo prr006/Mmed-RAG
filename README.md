@@ -11,7 +11,7 @@ the protocol, decision record and negative findings that explain what is not.
 
 | | |
 |---|---|
-| Verification | **802 tests · 12 gates · 0 failures** (`python tools/m1_verify.py`) |
+| Verification | **809 tests · 12 gates · 0 failures** (`python tools/m1_verify.py`) |
 | Dependencies | the gates need **none** (D29); the four-domain pipeline needs the `mmed` extra |
 | Dataset | **not included** — FairVLMed, CC BY-NC-ND 4.0; acquired and audited on the operator's machine |
 | GPU | none required for the current tree; see [Hardware](#hardware-rtx-2050-4-gb) |
@@ -30,7 +30,7 @@ The sections below describe the earlier ophthalmology-only retrieval milestone (
 ## Quick start
 
 ```bash
-python3 tools/m1_verify.py          # 802 tests, 12 gates; exit 0 required
+python3 tools/m1_verify.py          # 809 tests, 12 gates; exit 0 required
 python3 tools/benchmark_index.py    # full-size synthetic index benchmark (~17 s)
 python3 tools/preflight_dataset.py  # S1 read-only preflight (--zip / --dataset-root / --annotations)
 python3 tools/audit_dataset.py     # S1 dataset audit: CSV vs tree, NPZ structure, labels
@@ -167,7 +167,7 @@ docs/        feasibility report · M1 retrieval spec · decision record (D01–D
              S1_HARDENING.md — 19-area defect register with dispositions, and the 10k rehearsal
 m1/          config.py (every scientific constant) · data/ · eval/ · retrieval/ · experiment/
 m1/multidomain/  the four-domain pipeline; tools/mmed.py is its command line
-m1/tests/    802 tests across 12 gates
+m1/tests/    809 tests across 12 gates
 tools/       m1_verify (stdlib gate harness) · benchmark_index · preflight_dataset
              fingerprint_archive · audit_dataset · synthetic_dataset · m1_vendor.sh
 vendor/PIN   upstream commit 45ceed33eef4c443e5af3313da391f5edf6c16db

@@ -85,6 +85,10 @@ def parser() -> argparse.ArgumentParser:
     sub.add_argument("--reference-up-to", type=int, default=400,
                      help="largest sample that the slow reference method also searches")
     sub.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    sub.add_argument("--diagnostics", action="store_true",
+                     help="also save every pair and group; the fingerprint store is only read")
+    sub.add_argument("--largest", type=int, default=10,
+                     help="groups that --diagnostics describes in full")
     add("benchmark", model=True).add_argument("--batch-size", type=int, default=8)
     add("compare")
     sub = add("embed", model=True)
@@ -174,7 +178,8 @@ def run(args: argparse.Namespace) -> int:
               f"{len(found['set_aside'])} records are tied to a held-out record of another one")
     elif args.command == "benchmark-duplicates":
         result = project.benchmark_duplicates(args.dataset, args.sizes, seed=args.seed,
-                                              reference_up_to=args.reference_up_to)
+                                              reference_up_to=args.reference_up_to,
+                                              diagnostics=args.diagnostics, largest=args.largest)
         print(f"saved in {result['folder']}")
         return int(any(s["reference"] and not s["reference"]["identical_result"]
                        for s in result["sizes"]))
